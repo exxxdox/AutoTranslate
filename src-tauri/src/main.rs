@@ -6,23 +6,25 @@ mod core;
 mod pipeline;
 mod timing;
 mod translation;
+mod usage;
 
 use asr::{Acceleration, AsrModel, Backend};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, Monitor, State, WindowEvent};
-use tauri_plugin_dialog::DialogExt;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, Monitor, State, WindowEvent, Wry};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Settings {
     device_id: Option<String>,
-    model_dir: Option<String>,
     asr_model: AsrModel,
     font_size: u32,
     opacity: f32,
@@ -36,7 +38,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             device_id: None,
-            model_dir: None,
             asr_model: AsrModel::Low,
             font_size: 34,
             opacity: 0.75,
@@ -45,12 +46,6 @@ impl Default for Settings {
             locale: None,
             acceleration: Acceleration::Auto,
         }
-    }
-}
-
-impl Settings {
-    fn model_directory<'a>(&'a self, default: &'a Path) -> &'a Path {
-        self.model_dir.as_deref().map(Path::new).unwrap_or(default)
     }
 }
 
@@ -90,12 +85,27 @@ struct Application {
     control: Mutex<Control>,
     session: AtomicU64,
     preparing_models: AtomicBool,
+    tray: Mutex<Option<TrayMenu>>,
+}
+
+struct TrayMenu {
+    toggle: MenuItem<Wry>,
+    settings: MenuItem<Wry>,
+    quit: MenuItem<Wry>,
 }
 
 #[derive(Serialize)]
 struct OptionItem {
     id: String,
     name: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelProgress {
+    file: String,
+    downloaded: u64,
+    total: u64,
 }
 
 #[tauri::command]
@@ -128,7 +138,6 @@ fn save_settings(
     fs::rename(temporary, state.directory.join("settings.json"))
         .map_err(|_| "settings_write_failed")?;
     if control.settings.device_id != settings.device_id
-        || control.settings.model_dir != settings.model_dir
         || control.settings.asr_model != settings.asr_model
         || control.settings.acceleration != settings.acceleration
     {
@@ -136,6 +145,7 @@ fn save_settings(
     }
     let monitor = settings.monitor.clone();
     control.settings = settings.clone();
+    update_tray(&app, &control);
     drop(control);
     place_overlay(&app, monitor.as_deref());
     let _ = app.emit("settings", &settings);
@@ -200,20 +210,8 @@ fn place_overlay(app: &AppHandle, selected: Option<&str>) {
 }
 
 #[tauri::command]
-async fn choose_model_dir(app: AppHandle) -> Result<Option<String>, &'static str> {
-    tauri::async_runtime::spawn_blocking(move || {
-        app.dialog()
-            .file()
-            .blocking_pick_folder()
-            .map(|file| {
-                file.into_path()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .map_err(|_| "model_picker_failed")
-            })
-            .transpose()
-    })
-    .await
-    .map_err(|_| "model_picker_failed")?
+fn model_directory(state: State<'_, Application>) -> String {
+    state.default_model_directory.to_string_lossy().into_owned()
 }
 
 fn worker_path() -> Result<PathBuf, &'static str> {
@@ -248,25 +246,32 @@ async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
                 return Err("pipeline_busy");
             }
             (
-                control
-                    .settings
-                    .model_directory(&state.default_model_directory)
-                    .to_path_buf(),
+                state.default_model_directory.clone(),
                 control.settings.asr_model,
             )
         };
         let result = (|| {
-            let status = translation::worker_command(&worker_path()?)
+            let mut child = translation::worker_command(&worker_path()?)
                 .arg("--prepare-models")
                 .arg(&path)
                 .arg("--asr-model")
                 .arg(model.id())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
+                .stderr(std::process::Stdio::piped())
+                .spawn()
                 .map_err(|_| "model_setup_failed")?;
-            if !status.success() {
+            if let Some(stderr) = child.stderr.take() {
+                // The sidecar reports download progress as prefixed JSON lines.
+                for line in BufReader::new(stderr).lines().map_while(|line| line.ok()) {
+                    if let Some(payload) = line.strip_prefix("AUTOTRANSLATE_PROGRESS ")
+                        && let Ok(progress) = serde_json::from_str::<ModelProgress>(payload)
+                    {
+                        let _ = app.emit_to("settings", "model-progress", progress);
+                    }
+                }
+            }
+            if !child.wait().map_err(|_| "model_setup_failed")?.success() {
                 return Err("model_setup_failed");
             }
             Ok(path.to_string_lossy().into_owned())
@@ -275,10 +280,7 @@ async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
         state.preparing_models.store(false, Relaxed);
         if result.is_ok()
             && control.settings.asr_model == model
-            && control
-                .settings
-                .model_directory(&state.default_model_directory)
-                == path
+            && state.default_model_directory == path
             && matches!(
                 control.status.message,
                 Some("asr_model_missing" | "model_missing" | "qwen_runtime_missing")
@@ -328,6 +330,7 @@ fn update_status(
         control.status.detected_language = None;
     }
     let _ = app.emit("status", &control.status);
+    update_tray(app, control);
 }
 
 fn show_subtitle(app: &AppHandle, control: &mut Control, subtitle: pipeline::Subtitle) -> bool {
@@ -347,16 +350,12 @@ fn show_subtitle(app: &AppHandle, control: &mut Control, subtitle: pipeline::Sub
     false
 }
 
-#[tauri::command]
-fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static str> {
+fn start_run(app: &AppHandle, state: &Application) -> Result<(), &'static str> {
     let mut control = state.control.lock().unwrap();
     if control.run.is_some() || state.preparing_models.load(Relaxed) {
         return Err("pipeline_busy");
     }
-    let models = control
-        .settings
-        .model_directory(&state.default_model_directory)
-        .to_path_buf();
+    let models = state.default_model_directory.clone();
     let worker = worker_path()?;
     let device = control.settings.device_id.clone();
     let acceleration = control.settings.acceleration;
@@ -366,8 +365,9 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
     control.timing = None;
     let _ = app.emit("timing", &control.timing);
     state.session.fetch_add(1, Relaxed);
-    update_status(&app, &mut control, "starting", None, None);
+    update_status(app, &mut control, "starting", None, None);
     drop(control);
+    let app = app.clone();
     std::thread::spawn(move || {
         let state = app.state::<Application>();
         let result = pipeline::run(
@@ -425,6 +425,11 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
     Ok(())
 }
 
+#[tauri::command]
+fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static str> {
+    start_run(&app, &state)
+}
+
 fn stop_run(app: &AppHandle, state: &Application, control: &mut Control) {
     if let Some(run) = &control.run {
         run.store(true, Relaxed);
@@ -439,29 +444,77 @@ fn stop(app: AppHandle, state: State<'_, Application>) {
     stop_run(&app, &state, &mut state.control.lock().unwrap());
 }
 
+fn quit_app(app: &AppHandle) {
+    let state = app.state::<Application>();
+    stop_run(app, &state, &mut state.control.lock().unwrap());
+    // Let the translation child observe cancellation before exiting the process.
+    for _ in 0..40 {
+        if state.control.lock().unwrap().run.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    app.exit(0);
+}
+
 #[tauri::command]
 async fn quit(app: AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || quit_app(&app)).await;
+}
+
+fn show_settings(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("settings") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn toggle_run(app: &AppHandle) {
     let state = app.state::<Application>();
-    stop_run(&app, &state, &mut state.control.lock().unwrap());
-    let worker_app = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        // Let the translation child observe cancellation before exiting the process.
-        for _ in 0..40 {
-            if worker_app
-                .state::<Application>()
-                .control
-                .lock()
-                .unwrap()
-                .run
-                .is_none()
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+    let running = state.control.lock().unwrap().run.is_some();
+    if running {
+        stop_run(app, &state, &mut state.control.lock().unwrap());
+    } else if !state.preparing_models.load(Relaxed) {
+        let _ = start_run(app, &state);
+    }
+}
+
+struct TrayText {
+    start: &'static str,
+    stop: &'static str,
+    settings: &'static str,
+    quit: &'static str,
+}
+
+fn tray_text(locale: Option<&str>) -> TrayText {
+    if usage::uses_chinese(locale) {
+        TrayText {
+            start: "开启字幕",
+            stop: "关闭字幕",
+            settings: "设置",
+            quit: "退出",
         }
-    })
-    .await;
-    app.exit(0);
+    } else {
+        TrayText {
+            start: "Start subtitles",
+            stop: "Stop subtitles",
+            settings: "Settings",
+            quit: "Quit",
+        }
+    }
+}
+
+fn update_tray(app: &AppHandle, control: &Control) {
+    let text = tray_text(control.settings.locale.as_deref());
+    let running = control.run.is_some();
+    if let Some(tray) = app.state::<Application>().tray.lock().unwrap().as_ref() {
+        let _ = tray
+            .toggle
+            .set_text(if running { text.stop } else { text.start });
+        let _ = tray.settings.set_text(text.settings);
+        let _ = tray.quit.set_text(text.quit);
+    }
 }
 
 fn default_model_directory(home: &Path) -> PathBuf {
@@ -478,13 +531,12 @@ fn main() {
                 let _ = window.set_focus();
             }
         }))
-        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
             list_devices,
             list_monitors,
-            choose_model_dir,
+            model_directory,
             prepare_models,
             get_status,
             get_subtitle,
@@ -519,7 +571,48 @@ fn main() {
                 }),
                 session: AtomicU64::new(0),
                 preparing_models: AtomicBool::new(false),
+                tray: Mutex::new(None),
             });
+            let text = tray_text(
+                app.state::<Application>()
+                    .control
+                    .lock()
+                    .unwrap()
+                    .settings
+                    .locale
+                    .as_deref(),
+            );
+            let toggle = MenuItem::with_id(app, "toggle", text.start, true, None::<&str>)?;
+            let settings_item =
+                MenuItem::with_id(app, "settings", text.settings, true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", text.quit, true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&toggle, &settings_item, &quit_item])?;
+            let mut tray = TrayIconBuilder::with_id("main")
+                .menu(&menu)
+                .tooltip("AutoTranslate")
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "toggle" => toggle_run(app),
+                    "settings" => show_settings(app),
+                    "quit" => {
+                        let app = app.clone();
+                        std::thread::spawn(move || quit_app(&app));
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray = tray.icon(icon);
+            }
+            tray.build(app)?;
+            app.state::<Application>()
+                .tray
+                .lock()
+                .unwrap()
+                .replace(TrayMenu {
+                    toggle,
+                    settings: settings_item,
+                    quit: quit_item,
+                });
+            usage::spawn(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

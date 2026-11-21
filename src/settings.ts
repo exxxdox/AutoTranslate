@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { copy, type CopyKey } from './copy'
-import { defaults, setSubtitleStyle, type Option, type Settings, type Status, type Timing } from './desktop'
+import { defaults, setSubtitleStyle, type ModelProgress, type Option, type Settings, type Status, type Timing, type Usage } from './desktop'
 import { formatSpeechLanguages, getLocale } from './presentation'
 
 const timingFields = ['speechMs', 'segmentationMs', 'asrQueueMs', 'asrMs',
@@ -38,6 +38,18 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
                 <dt class="muted" data-copy="supportedLanguages"></dt>
                 <dd id="supported-languages"></dd>
               </div>
+              <div class="flex flex-wrap gap-x-1.5">
+                <dt class="muted" data-copy="memory"></dt>
+                <dd id="usage-memory" class="font-medium tabular-nums"></dd>
+              </div>
+              <div class="flex flex-wrap gap-x-1.5">
+                <dt class="muted" data-copy="vram"></dt>
+                <dd id="usage-vram" class="font-medium tabular-nums"></dd>
+              </div>
+              <div class="flex flex-wrap gap-x-1.5">
+                <dt class="muted" data-copy="cpu"></dt>
+                <dd id="usage-cpu" class="font-medium tabular-nums"></dd>
+              </div>
             </dl>
           </div>
           <button id="toggle" class="button primary" type="button"></button>
@@ -67,8 +79,14 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
               <div class="mt-1.5 grid gap-1.5">
                 <p id="model-help" class="muted text-xs" data-copy="modelHelp"></p>
                 <div class="flex flex-wrap gap-2">
-                  <button id="browse" class="button" type="button" data-copy="browse"></button>
                   <button id="download" class="button" type="button"></button>
+                </div>
+                <div id="download-progress" class="grid gap-1" hidden>
+                  <div class="h-1.5 overflow-hidden rounded-full bg-[#222932]" role="progressbar"
+                    aria-valuemin="0" aria-valuemax="100">
+                    <div id="download-bar" class="h-full rounded-full bg-[var(--accent)]"></div>
+                  </div>
+                  <p id="download-status" class="muted text-xs tabular-nums"></p>
                 </div>
               </div>
               <div class="mt-2 grid gap-1">
@@ -142,9 +160,14 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const monitor = byId<HTMLSelectElement>('monitor')
   const toggle = byId<HTMLButtonElement>('toggle')
   const refresh = byId<HTMLButtonElement>('refresh')
-  const browse = byId<HTMLButtonElement>('browse')
   const download = byId<HTMLButtonElement>('download')
   const quit = byId<HTMLButtonElement>('quit')
+  const downloadProgress = byId('download-progress')
+  const downloadBar = byId('download-bar')
+  const downloadStatus = byId('download-status')
+  const usageMemory = byId('usage-memory')
+  const usageVram = byId('usage-vram')
+  const usageCpu = byId('usage-cpu')
   const preview = byId('preview')
   const statusLine = byId('status')
   const backendLine = byId('backend')
@@ -160,11 +183,14 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   let settings = { ...defaults }
   let status: Status = { state: 'idle', message: null, backend: null, detectedLanguage: null, supportedLanguages: [] }
   let timing: Timing | null = null
+  let usage: Usage | null = null
+  let modelProgress: ModelProgress | null = null
+  let modelDirectory = ''
   let devices: Option[] = []
   let monitors: Option[] = []
   let locale = getLocale(settings.locale, navigator.language)
   let actionError: string | null = null
-  let pending: 'loading' | 'toggle' | 'refresh' | 'browse' | 'download' | 'quit' | null = desktop ? 'loading' : null
+  let pending: 'loading' | 'toggle' | 'refresh' | 'download' | 'quit' | null = desktop ? 'loading' : null
   let lastSave = Promise.resolve(true)
   let statusRevision = 0
   let timingRevision = 0
@@ -192,11 +218,25 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     detectedLanguage.textContent = speechLanguages.detected ?? message('noLanguageDetected')
     supportedLanguages.textContent = speechLanguages.supported || '—'
     toggle.textContent = message(active ? 'stop' : 'start')
-    download.textContent = message(pending === 'download' ? 'downloading' : 'download')
-    download.setAttribute('aria-busy', String(pending === 'download'))
+    const downloading = pending === 'download'
+    download.textContent = message(downloading ? 'downloading' : 'download')
+    download.setAttribute('aria-busy', String(downloading))
+    // Unknown content length stays indeterminate instead of showing a false percentage.
+    const percent = modelProgress && modelProgress.total > 0
+      ? Math.min(100, Math.round(modelProgress.downloaded / modelProgress.total * 100))
+      : null
+    downloadProgress.hidden = !downloading
+    downloadProgress.setAttribute('aria-label', message('downloading'))
+    if (percent === null) downloadProgress.removeAttribute('aria-valuenow')
+    else downloadProgress.setAttribute('aria-valuenow', String(percent))
+    downloadBar.style.width = `${percent ?? 100}%`
+    downloadBar.classList.toggle('animate-pulse', percent === null)
+    downloadStatus.textContent = modelProgress?.file
+      ? `${modelProgress.file}${percent === null ? '' : ` · ${percent}%`}`
+      : message('downloading')
 
     toggle.disabled = refresh.disabled = quit.disabled = !desktop || pending !== null
-    browse.disabled = download.disabled = asrModel.disabled = acceleration.disabled = !desktop || pending !== null || active
+    download.disabled = asrModel.disabled = acceleration.disabled = !desktop || pending !== null || active
     for (const control of fixedInputs) control.disabled = pending === 'loading'
   }
 
@@ -209,6 +249,16 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     showOptions(monitor, monitors, 'defaultMonitor', settings.monitor)
     renderStatus()
     renderTiming()
+    renderUsage()
+  }
+
+  function renderUsage() {
+    const megabytes = (value: number) => `${new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(value)} MB`
+    usageMemory.textContent = usage ? megabytes(usage.memoryMb) : '—'
+    usageVram.textContent = usage?.vramMb != null ? megabytes(usage.vramMb) : '—'
+    usageCpu.textContent = usage?.cpuPercent != null
+      ? `${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(usage.cpuPercent)}%`
+      : '—'
   }
 
   function renderTiming() {
@@ -232,7 +282,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
 
   function renderValues() {
     language.value = settings.locale ? getLocale(settings.locale, navigator.language) : ''
-    modelPath.value = settings.modelDir ?? ''
+    modelPath.value = modelDirectory
     modelPath.title = modelPath.value
     asrModel.value = settings.asrModel
     acceleration.value = settings.acceleration
@@ -307,15 +357,10 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     }
   }
 
-  async function pickModel(command: 'choose_model_dir' | 'prepare_models') {
-    // The downloader reads the preset and model folder from the saved settings.
-    if (command === 'prepare_models' && !(await lastSave || await saveSettings())) return
-    const path = await invoke<string | null>(command)
-    if (!path) return
-    settings = { ...settings, modelDir: path }
-    modelPath.value = path
-    modelPath.title = path
-    await saveSettings()
+  async function prepareModels() {
+    // Downloads always install into the fixed model directory.
+    if (!(await lastSave || await saveSettings())) return
+    await invoke('prepare_models')
   }
 
   language.addEventListener('change', () => {
@@ -339,8 +384,10 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     await loadStatus()
   }))
   refresh.addEventListener('click', () => void run('refresh', loadOptions))
-  browse.addEventListener('click', () => void run('browse', () => pickModel('choose_model_dir')))
-  download.addEventListener('click', () => void run('download', () => pickModel('prepare_models')))
+  download.addEventListener('click', () => {
+    modelProgress = null
+    void run('download', prepareModels)
+  })
   quit.addEventListener('click', () => void run('quit', async () => {
     await lastSave
     await invoke('quit')
@@ -361,8 +408,21 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
         timingRevision += 1
         renderTiming()
       }),
+      listen<ModelProgress>('model-progress', ({ payload }) => {
+        modelProgress = payload
+        renderStatus()
+      }),
+      listen<Usage>('usage', ({ payload }) => {
+        usage = payload
+        renderUsage()
+      }),
     ])
-    settings = await invoke<Settings>('get_settings')
+    const [loadedSettings, directory] = await Promise.all([
+      invoke<Settings>('get_settings'),
+      invoke<string>('model_directory'),
+    ])
+    settings = loadedSettings
+    modelDirectory = directory
     await Promise.all([loadStatus(), loadOptions(), loadTiming()])
   } catch (error) {
     actionError = typeof error === 'string' ? error : 'failed'

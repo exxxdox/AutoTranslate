@@ -1,0 +1,205 @@
+use serde::Serialize;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::System::Performance::{
+    PDH_CSTATUS_NO_INSTANCE, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+    PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_NO_DATA, PdhAddEnglishCounterW,
+    PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::core::{HSTRING, PCWSTR};
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    memory_mb: u64,
+    vram_mb: Option<u64>,
+    cpu_percent: Option<f32>,
+}
+
+pub fn uses_chinese(locale: Option<&str>) -> bool {
+    match locale {
+        Some(locale) => locale.starts_with("zh"),
+        // The interface follows the Windows UI language when no choice is saved.
+        None => system_language_is_chinese(),
+    }
+}
+
+fn system_language_is_chinese() -> bool {
+    // SAFETY: GetUserDefaultUILanguage has no preconditions and touches no memory we own.
+    unsafe { GetUserDefaultUILanguage() & 0x3ff == 0x04 }
+}
+
+fn cpu_percent(previous: (u64, Instant), current: u64, now: Instant, cores: f64) -> f32 {
+    let elapsed = now.saturating_duration_since(previous.1).as_secs_f64();
+    if elapsed <= 0.0 || cores <= 0.0 {
+        return 0.0;
+    }
+    // GetProcessTimes reports 100 ns ticks; normalize against wall time and core count.
+    let used = current.saturating_sub(previous.0) as f64 / 10_000_000.0;
+    (used / elapsed / cores * 100.0).clamp(0.0, 100.0) as f32
+}
+
+fn ticks(value: FILETIME) -> u64 {
+    (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime)
+}
+
+fn cpu_ticks() -> Option<u64> {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: GetCurrentProcess is a pseudo handle and every out-pointer is a valid FILETIME.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
+    Some(ticks(kernel) + ticks(user))
+}
+
+fn memory_mb() -> u64 {
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the counter buffer size matches the struct and the handle is the caller's process.
+    let measured =
+        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) }.is_ok();
+    if measured {
+        counters.WorkingSetSize as u64 / (1024 * 1024)
+    } else {
+        0
+    }
+}
+
+struct Sampler {
+    query: Option<PDH_HQUERY>,
+    counter: Option<PDH_HCOUNTER>,
+    previous_cpu: Option<(u64, Instant)>,
+    cores: f64,
+}
+
+impl Sampler {
+    fn new() -> Self {
+        let mut query = PDH_HQUERY::default();
+        let mut counter = PDH_HCOUNTER::default();
+        // SAFETY: both handles are initialized by PDH; the counter path outlives the call.
+        let ready = unsafe {
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
+                false
+            } else {
+                // Wildcard instances cover every engine/LUID the process allocates on.
+                let path = HSTRING::from(format!(
+                    r"\GPU Process Memory(pid_{}*)\Local Usage",
+                    std::process::id()
+                ));
+                PdhAddEnglishCounterW(query, PCWSTR::from_raw(path.as_ptr()), 0, &mut counter) == 0
+            }
+        };
+        Self {
+            query: ready.then_some(query),
+            counter: ready.then_some(counter),
+            previous_cpu: None,
+            cores: std::thread::available_parallelism().map_or(1, |cores| cores.get()) as f64,
+        }
+    }
+
+    fn vram_mb(&self) -> Option<u64> {
+        let (query, counter) = (self.query?, self.counter?);
+        // SAFETY: handles were created by PDH; the returned array is read only inside its buffer.
+        unsafe {
+            if PdhCollectQueryData(query) != 0 {
+                return None;
+            }
+            let mut bytes = 0u32;
+            let mut count = 0u32;
+            let status =
+                PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None);
+            if status == PDH_CSTATUS_NO_INSTANCE || status == PDH_NO_DATA {
+                return Some(0);
+            }
+            if status != PDH_MORE_DATA {
+                return None;
+            }
+            // u64 elements keep the buffer aligned for PDH_FMT_COUNTERVALUE_ITEM_W.
+            let mut buffer = vec![0u64; (bytes as usize).div_ceil(8)];
+            let status = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut bytes,
+                &mut count,
+                Some(buffer.as_mut_ptr().cast()),
+            );
+            if status != 0 {
+                return None;
+            }
+            let items = std::slice::from_raw_parts(
+                buffer.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
+                count as usize,
+            );
+            let total: f64 = items
+                .iter()
+                .filter(|item| item.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA)
+                .map(|item| item.FmtValue.Anonymous.doubleValue)
+                .sum();
+            Some((total / (1024.0 * 1024.0)).round() as u64)
+        }
+    }
+
+    fn sample(&mut self) -> Usage {
+        let memory_mb = memory_mb();
+        let now = Instant::now();
+        let cpu_percent = match cpu_ticks() {
+            Some(current) => self
+                .previous_cpu
+                .replace((current, now))
+                .map(|previous| cpu_percent(previous, current, now, self.cores)),
+            None => None,
+        };
+        Usage {
+            memory_mb,
+            vram_mb: self.vram_mb(),
+            cpu_percent,
+        }
+    }
+}
+
+pub fn spawn(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut sampler = Sampler::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = app.emit_to("settings", "usage", &sampler.sample());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_usage_is_normalized_by_elapsed_time_and_core_count() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(1);
+        // One second of CPU time over one second on four cores is a quarter of the machine.
+        assert_eq!(cpu_percent((0, start), 10_000_000, now, 4.0), 25.0);
+        assert_eq!(cpu_percent((5, start), 5, now, 4.0), 0.0);
+    }
+
+    #[test]
+    fn tray_language_follows_a_saved_locale_and_falls_back_to_windows() {
+        assert!(uses_chinese(Some("zh-CN")));
+        assert!(uses_chinese(Some("zh")));
+        assert!(!uses_chinese(Some("en")));
+    }
+}

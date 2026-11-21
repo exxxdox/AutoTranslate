@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
-
+PROGRESS_PREFIX = 'AUTOTRANSLATE_PROGRESS '
 MAX_MODEL_SIZE = 1024 * 1024 * 1024
 MAX_RECOGNIZER_SIZE = 3 * MAX_MODEL_SIZE
 MANIFEST = Path(__file__).with_name('model-sources.json')
@@ -56,12 +56,25 @@ def has_package_files(directory):
     )
 
 
-def download_model(url, candidate, limit):
+def report_progress(file_name, downloaded, total):
+    print(PROGRESS_PREFIX + json.dumps({'file': file_name, 'downloaded': downloaded, 'total': total}),
+          file=sys.stderr, flush=True)
+
+
+def download_model(url, candidate, limit, progress=None):
     with urlopen(url, timeout=30) as response, candidate.open('wb') as output:
+        # BytesIO stand-ins used by tests may not expose response headers.
+        total = int(getattr(response, 'headers', {}).get('Content-Length') or 0)
+        downloaded = 0
         while chunk := response.read(1024 * 1024):
             if output.tell() + len(chunk) > limit:
                 raise ValueError(f'Model download exceeds size limit: {candidate.name}')
             output.write(chunk)
+            downloaded += len(chunk)
+            if progress:
+                progress(downloaded, total)
+        if progress:
+            progress(downloaded, total)
 
 
 def prepare_candidate(entry, candidate, source_directory):
@@ -73,8 +86,18 @@ def prepare_candidate(entry, candidate, source_directory):
             raise ValueError(f'Model import exceeds size limit: {file_name}')
         shutil.copyfile(source, candidate)
     else:
+        last_report = [-1]
+
+        def progress(downloaded, total):
+            # One line per percent (or per 16 MiB without a length) keeps the pipe quiet.
+            step = downloaded * 100 // total if total else downloaded // (16 * 1024 * 1024)
+            if step == last_report[0]:
+                return
+            last_report[0] = step
+            report_progress(file_name, downloaded, total)
+
         try:
-            download_model(entry['url'], candidate, limit)
+            download_model(entry['url'], candidate, limit, progress)
         except (OSError, HTTPException):
             fallback = entry.get('mirror')
             if not fallback:
@@ -82,7 +105,7 @@ def prepare_candidate(entry, candidate, source_directory):
             # Use the same pinned digest for the mirror even when the primary is unreachable.
             if entry.get('runtime'):
                 fallback = Request(fallback, headers={'Accept': 'application/octet-stream'})
-            download_model(fallback, candidate, limit)
+            download_model(fallback, candidate, limit, progress)
     if checksum(candidate) != entry['sha256']:
         raise ValueError(f'SHA-256 does not match the release manifest: {file_name}')
 

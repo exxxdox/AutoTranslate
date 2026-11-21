@@ -81,6 +81,19 @@ class ModelInstallTest(unittest.TestCase):
                 install_models(self.destination / 'corrupt', manifest=manifest)
         self.assertFalse((self.destination / 'corrupt' / source.name).exists())
 
+    def test_network_download_reports_progress_for_the_ui(self):
+        source = self.source / 'ggml-base.bin'
+        source.write_bytes(b'weights')
+        manifest = self.manifest(source, tier='low', url='https://models.example/base')
+
+        class Response(BytesIO):
+            headers = {'Content-Length': '7'}
+
+        with patch('models.urlopen', return_value=Response(b'weights')), \
+                patch('models.report_progress') as report:
+            install_models(self.destination, manifest=manifest)
+        self.assertEqual(report.call_args_list[-1].args, (source.name, 7, 7))
+
     def test_runtime_fallback_requests_binary_release_asset(self):
         source = self.source / 'runtime.zip'
         source.write_bytes(b'verified release')

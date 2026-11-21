@@ -1,6 +1,5 @@
 export type Settings = {
   deviceId: string | null
-  modelDir: string | null
   asrModel: 'low' | 'medium' | 'high'
   fontSize: number
   opacity: number
@@ -11,6 +10,10 @@ export type Settings = {
 }
 
 export type Option = { id: string; name: string }
+
+export type ModelProgress = { file: string; downloaded: number; total: number }
+
+export type Usage = { memoryMb: number; vramMb: number | null; cpuPercent: number | null }
 
 export type Status = {
   state: 'idle' | 'starting' | 'running' | 'error'
@@ -35,7 +38,6 @@ export type Timing = {
 
 export const defaults: Settings = {
   deviceId: null,
-  modelDir: null,
   asrModel: 'low',
   fontSize: 34,
   opacity: 0.75,
