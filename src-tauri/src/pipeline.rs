@@ -513,17 +513,13 @@ mod tests {
         let model_dir = std::env::var_os("AUTOTRANSLATE_SMOKE_MODELS").expect("model directory");
         let worker = std::env::var_os("AUTOTRANSLATE_SMOKE_WORKER").expect("worker executable");
         let fixture = std::env::var_os("AUTOTRANSLATE_SMOKE_WAV").expect("JFK WAV fixture");
-        let require_gpu = std::env::var("AUTOTRANSLATE_SMOKE_ACCELERATION").as_deref() == Ok("gpu");
-        let acceleration = if require_gpu {
-            Acceleration::Gpu
-        } else {
-            Acceleration::Cpu
-        };
-        let expected_backend = if require_gpu {
-            Backend::Gpu
-        } else {
-            Backend::Cpu
-        };
+        let (acceleration, expected_backend, expected_warning) =
+            match std::env::var("AUTOTRANSLATE_SMOKE_ACCELERATION").as_deref() {
+                Ok("gpu") => (Acceleration::Auto, Backend::Gpu, None),
+                // Launch this case with the Vulkan driver hidden from the test process.
+                Ok("fallback") => (Acceleration::Gpu, Backend::Cpu, Some("gpu_unavailable")),
+                _ => (Acceleration::Cpu, Backend::Cpu, None),
+            };
         let stop = AtomicBool::new(false);
         let session = AtomicU64::new(1);
         let (sender, receiver) = mpsc::channel();
@@ -545,7 +541,8 @@ mod tests {
             });
             let verification = (|| -> Result<(), String> {
                 match receiver.recv_timeout(Duration::from_secs(30)) {
-                    Ok(Event::Running(backend, None)) if backend == expected_backend => {}
+                    Ok(Event::Running(backend, warning))
+                        if (backend, warning) == (expected_backend, expected_warning) => {}
                     Ok(Event::Running(backend, warning)) => {
                         return Err(format!(
                             "Expected {expected_backend:?}, got {backend:?}: {warning:?}"

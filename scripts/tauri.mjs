@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,6 +33,11 @@ function windowsToolchain() {
     process.env.CMAKE_GENERATOR = 'Ninja'
   }
 
+  const sdk = process.env.VULKAN_SDK ?? join(root, 'tmp', 'vulkan-sdk')
+  if (!['Include/vulkan/vulkan_core.h', 'Lib/vulkan-1.lib', 'Bin/glslc.exe'].every(file => existsSync(join(sdk, file)))) {
+    throw Error('Install the Windows x64 Vulkan SDK and set VULKAN_SDK to its installation directory.')
+  }
+  process.env.VULKAN_SDK = sdk
   const toolDirectory = join(root, 'tmp', 'windows-tools')
   const bundled = join(toolDirectory, 'clang', 'native')
   const clangCandidates = [process.env.LIBCLANG_PATH,
@@ -59,9 +64,33 @@ function windowsToolchain() {
   }
 }
 
+function shortWindowsTarget() {
+  if (process.env.CARGO_TARGET_DIR) return
+  // The nested Vulkan shader build can exceed MSVC's path limit in the normal Cargo target.
+  const targetRoot = join(root, 'tmp')
+  mkdirSync(targetRoot, { recursive: true })
+  const target = realpathSync.native(targetRoot)
+  const candidates = ['V:', 'W:', 'X:', 'Y:', 'Z:']
+  // Concurrent builds and repeated dev starts share the same mapping for this Windows session.
+  const isTargetDrive = candidate => {
+    try {
+      return realpathSync.native(`${candidate}\\`) === target
+    } catch {
+      return false
+    }
+  }
+  const drive = candidates.find(isTargetDrive) ?? candidates.find(candidate =>
+    spawnSync('subst.exe', [candidate, target], { stdio: 'ignore' }).status === 0 || isTargetDrive(candidate))
+  if (!drive) throw Error('Could not map a short Cargo target path. Set CARGO_TARGET_DIR to a short absolute directory.')
+  const folder = drive[0].toLowerCase()
+  process.env.CARGO_TARGET_DIR = `${drive}\\${folder}`
+  console.log(`Cargo output: ${join(targetRoot, folder)}`)
+}
+
 try {
   if (process.platform === 'win32' && ['dev', 'build'].includes(args[0]) && !args.some(arg => ['--help', '-h'].includes(arg))) {
     windowsToolchain()
+    shortWindowsTarget()
   }
   const cli = createRequire(import.meta.url).resolve('@tauri-apps/cli/tauri.js')
   const child = spawnSync(process.execPath, [cli, ...args], { stdio: 'inherit' })

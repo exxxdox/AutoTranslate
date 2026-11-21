@@ -2,7 +2,7 @@
 
 ## 构建环境
 
-开发环境使用 Windows 11 x64、Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK、CMake、Node.js、pnpm 和 uv。前端使用 WebView2。翻译进程构建使用 Windows x64 Python 3.12，安装包会携带 Python 运行时。
+开发环境使用 Windows 11 x64、Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK、CMake、Node.js、pnpm 和 uv。构建语音识别后端还需要 [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows)，当前终端的 `VULKAN_SDK` 应指向 SDK 安装目录。前端使用 WebView2。翻译进程构建使用 Windows x64 Python 3.12，安装包会携带 Python 运行时。
 
 ```powershell
 pnpm install --frozen-lockfile
@@ -10,7 +10,7 @@ pwsh -NoProfile -File scripts/build-sidecar.ps1
 pnpm tauri build --config src-tauri/tauri.bundle.json
 ```
 
-NSIS 安装程序在 `src-tauri/target/release/bundle/nsis`。构建需使用上述 Tauri 配置将已生成的 Argos 可执行文件加入安装包。
+NSIS 安装程序位于终端显示的 Cargo 输出目录下的 `release/bundle/nsis`，默认通常为 `tmp/v/release/bundle/nsis`。上述 Tauri 配置会将已生成的 Argos 可执行文件加入安装包。只发布一个 Windows x64 安装包，包含 CPU 和 Vulkan 两种识别后端。
 
 ## 本地调试
 
@@ -20,20 +20,11 @@ NSIS 安装程序在 `src-tauri/target/release/bundle/nsis`。构建需使用上
 
 ## Whisper GPU 加速
 
-设置页的「语音识别加速」支持自动、CPU 和 GPU（Vulkan）。自动模式优先使用能初始化的 Vulkan GPU。GPU 不可用或推理报错时回退到 CPU，运行状态会显示实际后端。VAD 和 Argos 文本翻译继续使用 CPU，已有模型目录可直接复用。
+默认的 `pnpm tauri dev` 和安装包都包含 CPU 和 Vulkan。设置页的「语音识别加速」支持自动、CPU 和 GPU（Vulkan）。自动模式优先使用能初始化的 Vulkan GPU。系统 Vulkan 运行时或兼容驱动不可用，或者 GPU 推理报错时，会回退到 CPU。运行状态显示实际后端。VAD 和 Argos 文本翻译使用 CPU，已有模型目录可直接复用。安装包运行无需 Vulkan SDK。
 
-从源码构建 Vulkan 版需要 [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows)，并让当前终端的 `VULKAN_SDK` 指向 SDK 目录。使用安装包时只需兼容的 Vulkan 显卡驱动和运行时。
+开发和打包命令会在当前 Windows 登录会话中映射并复用一个空闲盘符，避免 Vulkan 着色器构建超出 MSVC 的路径长度限制。已设置 `CARGO_TARGET_DIR` 时使用给定路径，不创建映射。直接运行 Cargo 测试时，也可手动将它指向较短的绝对路径。
 
-```powershell
-pnpm tauri dev --features gpu-vulkan
-pnpm tauri build --features gpu-vulkan --config src-tauri/tauri.bundle.json
-```
-
-常规构建提供纯 CPU 版，可用于没有 Vulkan 运行时的电脑。GPU 真机测试使用原有音频测试环境变量，另设 `AUTOTRANSLATE_SMOKE_ACCELERATION=gpu` 并在 Cargo 测试命令添加 `--features gpu-vulkan`。该测试要求实际选中 GPU 并成功生成中文字幕，回退到 CPU 会使测试失败。
-
-在较深的 Windows 目录中编译时，Vulkan 着色器的原生工具可能超过 MSVC 的路径长度限制。可将 `CARGO_TARGET_DIR` 指向较短的绝对路径，再运行上述构建命令。
-
-RTX 3070 Ti 真机测试已从 WASAPI 回环、Vulkan 转写和 Argos 翻译生成中文字幕。该样本中单次 GPU 转写约 25–117 毫秒，此数字只计转写推理。CPU 构建也通过了同一音频链路测试。
+RTX 3070 Ti 真机测试已从 WASAPI 回环、Vulkan 转写和 Argos 翻译生成中文字幕。该样本中单次 GPU 转写约 25–117 毫秒，此数字只计转写推理。
 
 ## 准备模型
 
@@ -53,6 +44,8 @@ python -B -m unittest discover -s sidecar -v
 ```
 
 Rust 测试中的 `system_audio_reaches_chinese_subtitles` 会实际播放指定 WAV 并监听默认输出设备，默认跳过。执行前选择可正常播放的输出设备，设好 `AUTOTRANSLATE_SMOKE_MODELS`、`AUTOTRANSLATE_SMOKE_WORKER`、`AUTOTRANSLATE_SMOKE_WAV`，分别指向模型目录、翻译进程 EXE 和 whisper.cpp 的 `jfk.wav` 测试素材。运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml system_audio_reaches_chinese_subtitles -- --ignored`。
+
+设置 `AUTOTRANSLATE_SMOKE_ACCELERATION=gpu` 可用同一测试验证自动选中 Vulkan。设置 `AUTOTRANSLATE_SMOKE_ACCELERATION=fallback` 和 `VK_LOADER_DRIVERS_DISABLE=*` 可隐藏驱动，验证显式请求 Vulkan 时同一个程序回退到 CPU 并继续生成字幕。完成后清除两个测试环境变量。
 
 MVP 已通过默认输出设备回放英语样本到中文字幕的实测。当前浮层滚动显示最近三条定稿，新字幕从底部加入，停止或超时后清屏。NSIS 安装包已通过归档完整性校验，包含应用和 Argos 工作进程。
 
