@@ -4,6 +4,7 @@ use std::time::Instant;
 pub struct Gate {
     session: u64,
     latest: (u64, u64),
+    latest_final: bool,
     expiry: Option<Instant>,
 }
 
@@ -12,6 +13,7 @@ impl Gate {
         Self {
             session,
             latest: (0, 0),
+            latest_final: false,
             expiry: None,
         }
     }
@@ -23,26 +25,31 @@ impl Gate {
         revision: u64,
         now: Instant,
         expiry: Instant,
+        finalized: bool,
     ) -> bool {
         let next = (segment, revision);
         if session != self.session
             || next <= self.latest
-            || (segment == self.latest.0 && self.expiry.is_none())
+            || (segment == self.latest.0
+                && self.expiry.is_none()
+                && (self.latest_final || !finalized))
             || now >= expiry
         {
             return false;
         }
         self.latest = next;
+        self.latest_final = finalized;
         self.expiry = Some(expiry);
         true
     }
 
-    pub fn expire(&mut self, now: Instant) -> bool {
+    pub fn expire(&mut self, now: Instant) -> Option<u64> {
         if self.expiry.is_some_and(|deadline| deadline <= now) {
             self.expiry = None;
-            return true;
+            // Only a clear of a draft may be followed by a newer final for the same row.
+            return Some(if self.latest_final { 0 } else { self.latest.1 });
         }
-        false
+        None
     }
 }
 
@@ -59,12 +66,24 @@ impl<T> Queue<T> {
         }
     }
 
-    pub fn push(&mut self, job: T) {
-        self.jobs.push_back(job);
-        if self.jobs.len() > self.capacity {
-            // Keep queued work near the currently playing audio when inference falls behind.
-            self.jobs.pop_front();
+    pub fn push_final(&mut self, job: T, is_draft: impl FnMut(&T) -> bool) -> Option<T> {
+        if self.capacity == 0 {
+            return Some(job);
         }
+        let first_draft = self.jobs.iter().position(is_draft);
+        let evicted = if self.jobs.len() == self.capacity {
+            // shortcut: sustained overload still evicts the oldest final, revisit if subtitles need a lossless history.
+            self.jobs.remove(first_draft.unwrap_or(0))
+        } else {
+            None
+        };
+        self.jobs
+            .insert(first_draft.unwrap_or(self.jobs.len()), job);
+        evicted
+    }
+
+    pub fn len(&self) -> usize {
+        self.jobs.len()
     }
 
     pub fn pop(&mut self) -> Option<T> {

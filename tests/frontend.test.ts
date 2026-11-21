@@ -23,6 +23,17 @@ test('a clear event ends the subtitle and rejects a duplicate result', () => {
   assert.equal(nextSubtitle(clear, final), clear)
 })
 
+test('an expired draft can receive its delayed final but rejects new drafts and stale revisions', () => {
+  const draft: Subtitle = { ...final, stage: 'draft', revision: 2 }
+  const expired: Subtitle = { ...draft, stage: 'clear', text: '' }
+  const settled = { ...final, revision: 3 }
+  const roll = rollSubtitles({ latest: draft, visible: [draft] }, expired)
+  assert.deepEqual(roll.visible, [])
+  assert.equal(rollSubtitles(roll, { ...draft, revision: 3 }), roll)
+  assert.equal(rollSubtitles(roll, { ...settled, revision: 2 }), roll)
+  assert.deepEqual(rollSubtitles(roll, settled).visible, [settled])
+})
+
 test('new subtitles keep up to three segments in reading order', () => {
   const empty: SubtitleRoll = { latest: { ...final, segment: 0, stage: 'clear' }, visible: [] }
   const lines = [5, 6, 7, 8].map(segment => ({ ...final, segment, text: String(segment) }))
@@ -34,6 +45,19 @@ test('new subtitles keep up to three segments in reading order', () => {
   assert.deepEqual(filled.visible, lines.slice(1))
   assert.equal(rollSubtitles(filled, lines[2]), filled)
   assert.equal(rollSubtitles(filled, lines[3]), filled)
+})
+
+test('a backlog can show more than three subtitles until the overlay clears', () => {
+  const empty: SubtitleRoll = { latest: { ...final, segment: 0, stage: 'clear' }, visible: [] }
+  const lines: Subtitle[] = Array.from({ length: 8 }, (_, index) => ({
+    ...final, segment: index + 1, backlogged: index === 2,
+  }))
+  const filled = lines.reduce(rollSubtitles, empty)
+  assert.deepEqual(filled.visible, lines.slice(-6))
+  const cleared = rollSubtitles(filled, { ...filled.latest, stage: 'clear', revision: 0 })
+  assert.deepEqual(lines.slice(0, 4).map(line => ({
+    ...line, segment: line.segment + lines.length, backlogged: false,
+  })).reduce(rollSubtitles, cleared).visible.map(line => line.segment), [10, 11, 12])
 })
 
 test('clearing or receiving a new session removes the old subtitle history', () => {

@@ -4,11 +4,13 @@ export type Subtitle = {
   session: number
   segment: number
   revision?: number
+  backlogged?: boolean
 }
 
 export type SubtitleRoll = { latest: Subtitle; visible: readonly Subtitle[] }
 
 const MAX_VISIBLE_SUBTITLES = 3
+const MAX_BACKLOG_SUBTITLES = 6
 
 export function nextSubtitle(current: Subtitle, incoming: Subtitle): Subtitle {
   // Older preview messages have no revision ordering and cannot overwrite streamed text.
@@ -16,7 +18,12 @@ export function nextSubtitle(current: Subtitle, incoming: Subtitle): Subtitle {
   // Prevent a late reply from putting expired text back in the overlay.
   const order = incoming.session - current.session || incoming.segment - current.segment
   if (order !== 0) return order > 0 ? incoming : current
-  if (current.stage === 'clear') return current
+  if (current.stage === 'clear') {
+    // A nonzero clear revision means an unfinalized draft timed out.
+    const expiredDraft = current.revision ?? 0
+    return expiredDraft > 0 && incoming.stage === 'final' && (incoming.revision ?? 0) > expiredDraft
+      ? incoming : current
+  }
   if (incoming.stage === 'clear') return incoming
   const revision = (incoming.revision ?? 0) - (current.revision ?? 0)
   return revision > 0 || (revision === 0 && current.stage === 'draft' && incoming.stage === 'final') ? incoming : current
@@ -35,7 +42,10 @@ export function rollSubtitles(current: SubtitleRoll, incoming: Subtitle): Subtit
   if (latest.stage === 'clear') return { latest, visible: [] }
 
   const previous = latest.session === current.latest.session ? current.visible : []
-  return { latest, visible: [...previous, latest].slice(-MAX_VISIBLE_SUBTITLES) }
+  // Keep the extra rows until the burst clears so the last queued result does not remove them.
+  const limit = latest.backlogged || previous.some(line => line.backlogged) || previous.length > MAX_VISIBLE_SUBTITLES
+    ? MAX_BACKLOG_SUBTITLES : MAX_VISIBLE_SUBTITLES
+  return { latest, visible: [...previous, latest].slice(-limit) }
 }
 
 export function getLocale(choice: string | null, browserLanguage: string): 'zh-CN' | 'en' {

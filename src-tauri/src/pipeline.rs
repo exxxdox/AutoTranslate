@@ -13,6 +13,7 @@ use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
 
 const TICK: Duration = Duration::from_millis(25);
 const FRAME: usize = 1600;
+const QUEUE_CAPACITY: usize = 16;
 const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
 /// Qwen3-ASR languages that have a bundled Argos route (Filipino and Macedonian are excluded).
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
@@ -27,6 +28,7 @@ pub struct Subtitle {
     pub session: u64,
     pub segment: u64,
     pub revision: u64,
+    pub backlogged: bool,
 }
 
 impl Subtitle {
@@ -37,6 +39,7 @@ impl Subtitle {
             session,
             segment,
             revision: 0,
+            backlogged: false,
         }
     }
 }
@@ -51,7 +54,7 @@ struct Job<T> {
     session: u64,
     segment: u64,
     revision: u64,
-    deadline: Instant,
+    draft_deadline: Option<Instant>,
     clock: Option<SegmentClock>,
     data: T,
 }
@@ -62,14 +65,17 @@ impl<T> Job<T> {
             session: self.session,
             segment: self.segment,
             revision: self.revision,
-            deadline: self.deadline,
+            draft_deadline: self.draft_deadline,
             clock: self.clock,
             data,
         }
     }
 
     fn live(&self, session: &AtomicU64) -> bool {
-        self.session == session.load(Relaxed) && Instant::now() < self.deadline
+        self.session == session.load(Relaxed)
+            && self
+                .draft_deadline
+                .is_none_or(|deadline| Instant::now() < deadline)
     }
 }
 
@@ -129,8 +135,8 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
 
     let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(32);
     let (output_tx, output_rx) = mpsc::channel::<Output>();
-    let asr_jobs = Mutex::new(Queue::<Job<Vec<f32>>>::new(4));
-    let translation_jobs = Mutex::new(Queue::<Job<Text>>::new(4));
+    let asr_jobs = Mutex::new(Queue::<Job<Vec<f32>>>::new(QUEUE_CAPACITY));
+    let translation_jobs = Mutex::new(Queue::<Job<Text>>::new(QUEUE_CAPACITY));
     let capture_generation = AtomicU64::new(0);
     let mut active_session = session.load(Relaxed);
 
@@ -227,21 +233,31 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             && job.live(session) =>
                     {
                         let now = Instant::now();
-                        let expiry = job.deadline.min(now + Duration::from_secs(4));
-                        if gate.accept_revision(job.session, job.segment, job.revision, now, expiry)
-                        {
+                        let expiry = now + Duration::from_secs(4);
+                        let expiry = job
+                            .draft_deadline
+                            .map_or(expiry, |deadline| expiry.min(deadline));
+                        let finalized = job.clock.is_some();
+                        if gate.accept_revision(
+                            job.session,
+                            job.segment,
+                            job.revision,
+                            now,
+                            expiry,
+                            finalized,
+                        ) {
                             visible_segment = job.segment;
+                            let asr_pending = asr_jobs.lock().unwrap().len();
+                            let translation_pending = translation_jobs.lock().unwrap().len();
                             emit(Event::Subtitle(
                                 Subtitle {
                                     text: job.data,
-                                    stage: if job.clock.is_some() {
-                                        "final"
-                                    } else {
-                                        "draft"
-                                    },
+                                    stage: if finalized { "final" } else { "draft" },
                                     session: active_session,
                                     segment: visible_segment,
                                     revision: job.revision,
+                                    // Expand the overlay when more results are likely to arrive in a burst.
+                                    backlogged: asr_pending + translation_pending >= 3,
                                 },
                                 job.clock,
                             ));
@@ -253,11 +269,10 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
             if result.is_err() {
                 break;
             }
-            if gate.expire(Instant::now()) {
-                emit(Event::Subtitle(
-                    Subtitle::clear(active_session, visible_segment),
-                    None,
-                ));
+            if let Some(revision) = gate.expire(Instant::now()) {
+                let mut cleared = Subtitle::clear(active_session, visible_segment);
+                cleared.revision = revision;
+                emit(Event::Subtitle(cleared, None));
             }
             let packet = match packets_rx.recv_timeout(TICK) {
                 Ok(packet) => Some(packet),
@@ -275,8 +290,8 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 combined.clear();
                 recent_audio.clear();
                 visible_segment = 0;
-                *asr_jobs.lock().unwrap() = Queue::new(4);
-                *translation_jobs.lock().unwrap() = Queue::new(4);
+                *asr_jobs.lock().unwrap() = Queue::new(QUEUE_CAPACITY);
+                *translation_jobs.lock().unwrap() = Queue::new(QUEUE_CAPACITY);
                 emit(Event::DetectedLanguage(None));
                 emit(Event::Subtitle(Subtitle::clear(active_session, 0), None));
             }
@@ -305,7 +320,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     samples,
                 }) = final_audio.or_else(|| segmenter.preview())
                 {
-                    // Longer windows need proportionally more ASR and translation time.
+                    // Drafts have a freshness budget. Finals can wait for the bounded queue to drain.
                     let budget = Duration::from_secs(6 + (samples.len() / 16_000) as u64);
                     enqueue(
                         &asr_jobs,
@@ -313,7 +328,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             session: active_session,
                             segment,
                             revision: 0,
-                            deadline: packet.timestamp + budget,
+                            draft_deadline: (!is_final).then_some(packet.timestamp + budget),
                             clock: is_final.then(|| {
                                 SegmentClock::new(
                                     active_session,
@@ -341,12 +356,24 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
 
 fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) {
     let mut queue = queue.lock().unwrap();
-    // A partial update can replace queued work for this row, but cannot evict a final job.
+    let now = Instant::now();
+    let finalized = job.clock.is_some();
+    // Stale drafts should not delay a final or use up queue slots.
     queue.retain(|pending| {
-        pending.session != job.session || pending.segment != job.segment || pending.clock.is_some()
+        pending.draft_deadline.is_none_or(|deadline| deadline > now)
+            && (pending.clock.is_some()
+                || pending.session != job.session
+                || (pending.segment != job.segment
+                    && (!finalized || pending.segment > job.segment)))
     });
-    if job.clock.is_some() {
-        queue.push(job);
+    if finalized {
+        let evicted = queue.push_final(job, |pending| pending.clock.is_none());
+        if let Some(evicted) = evicted.filter(|pending| pending.clock.is_some()) {
+            eprintln!(
+                "[subtitle queue] Dropped final segment {} in session {}: queue full",
+                evicted.segment, evicted.session
+            );
+        }
     } else {
         queue.push_if_space(job);
     }
@@ -438,7 +465,10 @@ fn recognize(
                     session: job.session,
                     segment: job.segment,
                     revision,
-                    deadline: job.deadline,
+                    draft_deadline: (!finalized).then(|| {
+                        job.draft_deadline
+                            .unwrap_or(decode_start + Duration::from_secs(4))
+                    }),
                     clock: final_clock,
                     data: text,
                 },
@@ -544,6 +574,46 @@ fn translation_status(error: TranslationError) -> &'static str {
 mod tests {
     use super::*;
     use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+
+    #[test]
+    fn a_sixteen_segment_backlog_keeps_every_final_live_in_order() {
+        let jobs = Mutex::new(Queue::new(QUEUE_CAPACITY));
+        let now = Instant::now();
+        let old = now - Duration::from_secs(30);
+        let session = AtomicU64::new(1);
+        enqueue(
+            &jobs,
+            Job {
+                session: 1,
+                segment: 1,
+                revision: 0,
+                draft_deadline: Some(now + Duration::from_secs(1)),
+                clock: None,
+                data: (),
+            },
+        );
+        for segment in 1..=16 {
+            enqueue(
+                &jobs,
+                Job {
+                    session: 1,
+                    segment,
+                    revision: 0,
+                    draft_deadline: None,
+                    clock: Some(SegmentClock::new(1, segment, 1000, old, old)),
+                    data: (),
+                },
+            );
+        }
+        let mut jobs = jobs.into_inner().unwrap();
+        for segment in 1..=16 {
+            let job = jobs.pop().expect("final job was dropped");
+            assert_eq!(job.segment, segment);
+            assert!(job.clock.is_some() && job.live(&session));
+            assert!(!job.live(&AtomicU64::new(2)));
+        }
+        assert!(jobs.pop().is_none());
+    }
 
     fn play_fixture(path: &Path) -> Result<(), String> {
         let wav = std::fs::read(path).map_err(|error| error.to_string())?;

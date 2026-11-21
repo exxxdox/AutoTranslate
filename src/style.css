@@ -184,6 +184,10 @@ body[data-view='overlay'] #app {
   translate: -50% calc(0% - var(--subtitle-position, 90%));
   display: grid;
   justify-items: center;
+  /* Keep the newest rows visible if large text and a backlog exceed the viewport. */
+  align-content: end;
+  max-height: 100%;
+  overflow: clip;
   gap: 0.25rem;
   width: max-content;
   max-width: 100%;
