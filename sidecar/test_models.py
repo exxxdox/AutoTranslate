@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from models import install_models
+from models import USER_AGENT, install_models
 
 
 class ModelInstallTest(unittest.TestCase):
@@ -74,12 +74,21 @@ class ModelInstallTest(unittest.TestCase):
         manifest = self.manifest(source, tier='low', url=primary, mirror=mirror)
         with patch('models.urlopen', side_effect=[TimeoutError(), BytesIO(b'weights')]) as download:
             install_models(self.destination, manifest=manifest)
-            self.assertEqual([call.args[0] for call in download.call_args_list], [primary, mirror])
+            self.assertEqual([call.args[0].full_url for call in download.call_args_list], [primary, mirror])
         self.assertEqual((self.destination / source.name).read_bytes(), b'weights')
         with patch('models.urlopen', side_effect=[TimeoutError(), BytesIO(b'corrupt')]):
             with self.assertRaisesRegex(ValueError, 'SHA-256'):
                 install_models(self.destination / 'corrupt', manifest=manifest)
         self.assertFalse((self.destination / 'corrupt' / source.name).exists())
+
+    def test_network_downloads_identify_as_a_browser(self):
+        # argos-net.com rejects urllib's default User-Agent with HTTP 403.
+        source = self.source / 'ggml-base.bin'
+        source.write_bytes(b'weights')
+        manifest = self.manifest(source, tier='low', url='https://models.example/base')
+        with patch('models.urlopen', return_value=BytesIO(b'weights')) as download:
+            install_models(self.destination, manifest=manifest)
+        self.assertEqual(download.call_args_list[0].args[0].get_header('User-agent'), USER_AGENT)
 
     def test_network_download_reports_progress_for_the_ui(self):
         source = self.source / 'ggml-base.bin'
@@ -125,7 +134,7 @@ class ModelInstallTest(unittest.TestCase):
             self.manifest(cpu, runtime='cpu', url='https://release.example/cpu')
         with patch('models.urlopen', side_effect=[BytesIO(b'CPU runtime'), TimeoutError()]) as download:
             install_models(self.destination, manifest=manifest)
-        self.assertEqual([call.args[0] for call in download.call_args_list],
+        self.assertEqual([call.args[0].full_url for call in download.call_args_list],
                          ['https://release.example/cpu', 'https://release.example/gpu'])
         self.assertTrue((self.destination / cpu.name).is_file())
         self.assertFalse((self.destination / gpu.name).exists())

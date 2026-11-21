@@ -10,6 +10,8 @@ from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 PROGRESS_PREFIX = 'AUTOTRANSLATE_PROGRESS '
+# argos-net.com answers 403 to urllib's default Python-urllib User-Agent.
+USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoTranslate/0.1'
 MAX_MODEL_SIZE = 1024 * 1024 * 1024
 MAX_RECOGNIZER_SIZE = 3 * MAX_MODEL_SIZE
 MANIFEST = Path(__file__).with_name('model-sources.json')
@@ -62,6 +64,9 @@ def report_progress(file_name, downloaded, total):
 
 
 def download_model(url, candidate, limit, progress=None):
+    # Mirror callers pass their own Request; plain URLs get the browser-like agent.
+    if isinstance(url, str):
+        url = Request(url, headers={'User-Agent': USER_AGENT})
     with urlopen(url, timeout=30) as response, candidate.open('wb') as output:
         # BytesIO stand-ins used by tests may not expose response headers.
         total = int(getattr(response, 'headers', {}).get('Content-Length') or 0)
