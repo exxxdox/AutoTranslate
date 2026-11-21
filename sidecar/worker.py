@@ -99,18 +99,27 @@ def main(packages_dir):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='AutoTranslate local translation worker')
+    parser = argparse.ArgumentParser(description='AutoTranslate local speech and translation worker')
     parser.add_argument('packages_dir', nargs='?', type=Path)
     parser.add_argument('--prepare-models', metavar='MODEL_ROOT', type=Path)
     parser.add_argument('--from-directory', metavar='MODEL_ARCHIVES', type=Path)
-    parser.add_argument('--asr-model', metavar='MODEL_FILE')
+    parser.add_argument('--qwen-asr', metavar='MODEL_ROOT', type=Path)
+    parser.add_argument('--asr-model', choices=('low', 'medium', 'high'))
+    parser.add_argument('--acceleration', choices=('auto', 'cpu', 'gpu'))
     args = parser.parse_args()
-    if args.prepare_models and not args.packages_dir:
+    if args.prepare_models and not (args.packages_dir or args.qwen_asr or args.acceleration):
         try:
             install_models(args.prepare_models, args.from_directory, asr_model=args.asr_model)
         except (OSError, ValueError) as error:
             sys.exit(str(error))
-    elif args.packages_dir and not (args.prepare_models or args.from_directory or args.asr_model is not None):
+    elif args.qwen_asr and not (args.packages_dir or args.prepare_models or args.from_directory):
+        from qwen_asr import run_worker
+
+        sys.stdin.reconfigure(encoding='utf-8')
+        sys.stdout.reconfigure(encoding='utf-8', newline='\n')
+        run_worker(args.qwen_asr, args.asr_model or 'low', args.acceleration or 'auto', sys.stdin, sys.stdout)
+    elif args.packages_dir and not (args.prepare_models or args.qwen_asr or args.from_directory
+                                    or args.asr_model or args.acceleration):
         main(args.packages_dir)
     else:
-        parser.error('Provide either the local Argos packages directory or --prepare-models')
+        parser.error('Provide the local Argos packages directory, --prepare-models, or --qwen-asr')

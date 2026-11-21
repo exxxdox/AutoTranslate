@@ -43,24 +43,35 @@ class ModelInstallTest(unittest.TestCase):
         base.write_bytes(b'base')
         high.write_bytes(b'high')
         vad.write_bytes(b'vad')
-        manifest = self.manifest(base, asr=True) + self.manifest(high, asr=True) + self.manifest(vad)
+        manifest = self.manifest(base, tier='low') + self.manifest(high, tier='high') + self.manifest(vad)
         install_models(self.destination, self.source, manifest)
         self.assertFalse((self.destination / high.name).exists())
         self.assertTrue((self.destination / vad.name).is_file())
 
         base.unlink()
         vad.unlink()
-        install_models(self.destination, self.source, manifest, asr_model=high.name)
+        install_models(self.destination, self.source, manifest, asr_model='high')
         self.assertEqual((self.destination / high.name).read_bytes(), b'high')
         self.assertEqual((self.destination / base.name).read_bytes(), b'base')
         with self.assertRaisesRegex(ValueError, 'Unknown speech recognition model'):
             install_models(self.destination, self.source, manifest, asr_model='../../unknown.bin')
 
+    def test_installs_both_files_for_only_the_selected_qwen_tier(self):
+        manifest = []
+        for tier in ('low', 'high'):
+            for role in ('weights', 'projector'):
+                source = self.source / f'{tier}-{role}.gguf'
+                source.write_bytes(b'verified synthetic Qwen asset')
+                manifest.extend(self.manifest(source, tier=tier, role=role))
+        install_models(self.destination, self.source, manifest, asr_model='high')
+        self.assertEqual(sorted(path.name for path in self.destination.iterdir()),
+                         ['high-projector.gguf', 'high-weights.gguf'])
+
     def test_downloads_from_verified_mirror_when_primary_is_unreachable(self):
         source = self.source / 'ggml-base.bin'
         source.write_bytes(b'weights')
         primary, mirror = 'https://models.example/base', 'https://mirror.example/base'
-        manifest = self.manifest(source, asr=True, url=primary, mirror=mirror)
+        manifest = self.manifest(source, tier='low', url=primary, mirror=mirror)
         with patch('models.urlopen', side_effect=[TimeoutError(), BytesIO(b'weights')]) as download:
             install_models(self.destination, manifest=manifest)
             self.assertEqual([call.args[0] for call in download.call_args_list], [primary, mirror])
@@ -69,6 +80,42 @@ class ModelInstallTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'SHA-256'):
                 install_models(self.destination / 'corrupt', manifest=manifest)
         self.assertFalse((self.destination / 'corrupt' / source.name).exists())
+
+    def test_runtime_fallback_requests_binary_release_asset(self):
+        source = self.source / 'runtime.zip'
+        source.write_bytes(b'verified release')
+        manifest = self.manifest(source, runtime='cpu', url='https://release.example/runtime.zip',
+                                 mirror='https://api.example/releases/assets/42')
+        with patch('models.urlopen', side_effect=[TimeoutError(), BytesIO(b'verified release')]) as download:
+            install_models(self.destination, manifest=manifest)
+        request = download.call_args_list[-1].args[0]
+        self.assertEqual(request.full_url, manifest[0]['mirror'])
+        self.assertEqual(request.get_header('Accept'), 'application/octet-stream')
+
+    def test_missing_vulkan_archive_still_prepares_required_offline_assets(self):
+        cpu = self.source / 'cpu.zip'
+        gpu = self.source / 'gpu.zip'
+        cpu.write_bytes(b'CPU runtime')
+        gpu.write_bytes(b'Vulkan runtime')
+        manifest = self.manifest(gpu, runtime='gpu') + self.manifest(cpu, runtime='cpu')
+        gpu.unlink()
+        install_models(self.destination, self.source, manifest)
+        self.assertEqual((self.destination / cpu.name).read_bytes(), b'CPU runtime')
+        self.assertFalse((self.destination / gpu.name).exists())
+
+    def test_network_fetch_installs_cpu_before_attempting_vulkan(self):
+        cpu = self.source / 'cpu.zip'
+        gpu = self.source / 'gpu.zip'
+        cpu.write_bytes(b'CPU runtime')
+        gpu.write_bytes(b'Vulkan runtime')
+        manifest = self.manifest(gpu, runtime='gpu', url='https://release.example/gpu') + \
+            self.manifest(cpu, runtime='cpu', url='https://release.example/cpu')
+        with patch('models.urlopen', side_effect=[BytesIO(b'CPU runtime'), TimeoutError()]) as download:
+            install_models(self.destination, manifest=manifest)
+        self.assertEqual([call.args[0] for call in download.call_args_list],
+                         ['https://release.example/cpu', 'https://release.example/gpu'])
+        self.assertTrue((self.destination / cpu.name).is_file())
+        self.assertFalse((self.destination / gpu.name).exists())
 
     def test_imports_verified_argos_package_and_reuses_existing_files(self):
         archive = self.source / 'package.argosmodel'

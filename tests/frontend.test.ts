@@ -46,6 +46,35 @@ test('clearing or receiving a new session removes the old subtitle history', () 
   assert.deepEqual(rollSubtitles(existing, newSession).visible, [newSession])
 })
 
+test('streaming revisions replace the same subtitle and stale revisions do not roll it back', () => {
+  const empty: SubtitleRoll = { latest: { ...final, segment: 0, stage: 'clear' }, visible: [] }
+  const draft: Subtitle = { ...final, stage: 'draft', revision: 1, text: '我会' }
+  const correction: Subtitle = { ...draft, revision: 2, text: '我不会' }
+  const first = rollSubtitles(empty, draft)
+  assert.deepEqual(first.visible, [draft])
+  const revised = rollSubtitles(first, correction)
+  assert.deepEqual(revised.visible, [correction])
+  assert.equal(rollSubtitles(revised, draft), revised)
+  const finished = { ...final, revision: 2 }
+  assert.deepEqual(rollSubtitles(revised, finished).visible, [finished])
+})
+
+test('a correction only changes its visible row and cannot reopen an evicted or cleared row', () => {
+  const lines = [5, 6, 7, 8].map(segment => ({ ...final, segment, text: String(segment), revision: 1 }))
+  const current: SubtitleRoll = { latest: lines[2], visible: lines.slice(0, 3) }
+  const incoming = { ...lines[0], text: '修正', revision: 2 }
+  const corrected = rollSubtitles(current, incoming)
+  assert.deepEqual(corrected.visible, [incoming, lines[1], lines[2]])
+  assert.equal(corrected.latest, lines[2])
+  assert.equal(rollSubtitles(corrected, { ...lines[0], stage: 'clear' }), corrected)
+  assert.equal(rollSubtitles(corrected, { ...incoming, session: 1 }), corrected)
+  const evicted = rollSubtitles(corrected, lines[3])
+  assert.equal(rollSubtitles(evicted, { ...incoming, revision: 3 }), evicted)
+  const cleared = rollSubtitles(evicted, { ...lines[3], stage: 'clear', revision: undefined })
+  assert.deepEqual(cleared.visible, [])
+  assert.equal(rollSubtitles(cleared, { ...lines[3], stage: 'draft', revision: 9 }), cleared)
+})
+
 test('the chosen settings language overrides the system language', () => {
   assert.equal(getLocale('en', 'zh-TW'), 'en')
   assert.equal(getLocale(null, 'zh-CN'), 'zh-CN')
@@ -56,7 +85,7 @@ test('recognition defaults to automatic acceleration', () => {
   assert.equal(defaults.acceleration, 'auto')
 })
 
-test('recognition defaults to the lightweight Whisper Base preset', () => {
+test('recognition defaults to the low Qwen3-ASR preset', () => {
   assert.equal(defaults.asrModel, 'low')
 })
 

@@ -60,7 +60,7 @@ struct Status {
     state: &'static str,
     message: Option<&'static str>,
     backend: Option<Backend>,
-    detected_language: Option<&'static str>,
+    detected_language: Option<String>,
     supported_languages: [&'static str; 4],
 }
 
@@ -260,7 +260,7 @@ async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
                 .arg("--prepare-models")
                 .arg(&path)
                 .arg("--asr-model")
-                .arg(model.filename())
+                .arg(model.id())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -281,7 +281,7 @@ async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
                 == path
             && matches!(
                 control.status.message,
-                Some("asr_model_missing" | "model_missing")
+                Some("asr_model_missing" | "model_missing" | "qwen_runtime_missing")
             )
         {
             update_status(&app, &mut control, "idle", None, None);
@@ -546,7 +546,7 @@ mod tests {
             serde_json::json!(["zh", "en", "ja", "ko"])
         );
 
-        status.detected_language = Some("es");
+        status.detected_language = Some("es".into());
         let detected = serde_json::to_value(&status).unwrap();
         assert_eq!(detected["detectedLanguage"], "es");
         assert_eq!(detected["supportedLanguages"], idle["supportedLanguages"]);
@@ -564,19 +564,17 @@ mod tests {
     fn saved_recognizer_presets_match_the_download_manifest() {
         let manifest: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("../../sidecar/model-sources.json")).unwrap();
-        for (preset, file) in [
-            ("low", "ggml-base.bin"),
-            ("medium", "ggml-small.bin"),
-            ("high", "ggml-large-v3-turbo-q5_0.bin"),
-        ] {
+        for preset in ["low", "medium", "high"] {
             let settings: super::Settings =
                 serde_json::from_value(serde_json::json!({"asrModel": preset})).unwrap();
-            assert_eq!(settings.asr_model.filename(), file);
-            assert!(
-                manifest
-                    .iter()
-                    .any(|entry| entry["asr"] == true && entry["file"] == file)
-            );
+            assert_eq!(settings.asr_model.id(), preset);
+            for role in ["weights", "projector"] {
+                assert!(
+                    manifest
+                        .iter()
+                        .any(|entry| entry["tier"] == preset && entry["role"] == role)
+                );
+            }
         }
     }
 

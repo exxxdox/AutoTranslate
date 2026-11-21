@@ -3,7 +3,7 @@ use std::time::Instant;
 
 pub struct Gate {
     session: u64,
-    latest: u64,
+    latest: (u64, u64),
     expiry: Option<Instant>,
 }
 
@@ -11,16 +11,28 @@ impl Gate {
     pub fn new(session: u64) -> Self {
         Self {
             session,
-            latest: 0,
+            latest: (0, 0),
             expiry: None,
         }
     }
 
-    pub fn accept(&mut self, session: u64, segment: u64, now: Instant, expiry: Instant) -> bool {
-        if session != self.session || segment <= self.latest || now >= expiry {
+    pub fn accept_revision(
+        &mut self,
+        session: u64,
+        segment: u64,
+        revision: u64,
+        now: Instant,
+        expiry: Instant,
+    ) -> bool {
+        let next = (segment, revision);
+        if session != self.session
+            || next <= self.latest
+            || (segment == self.latest.0 && self.expiry.is_none())
+            || now >= expiry
+        {
             return false;
         }
-        self.latest = segment;
+        self.latest = next;
         self.expiry = Some(expiry);
         true
     }
@@ -58,6 +70,16 @@ impl<T> Queue<T> {
     pub fn pop(&mut self) -> Option<T> {
         self.jobs.pop_front()
     }
+
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.jobs.retain(keep);
+    }
+
+    pub fn push_if_space(&mut self, job: T) {
+        if self.jobs.len() < self.capacity {
+            self.jobs.push_back(job);
+        }
+    }
 }
 
 pub struct AudioJob {
@@ -74,6 +96,7 @@ pub struct Segmenter {
     quiet: usize,
     voiced: usize,
     segment: u64,
+    last_preview: usize,
     speech_end: Option<Instant>,
 }
 
@@ -94,6 +117,7 @@ impl Segmenter {
         if self.audio.is_empty() {
             self.audio.append(&mut self.preroll);
             self.segment += 1;
+            self.last_preview = 0;
         }
         self.audio.extend_from_slice(samples);
         if speech {
@@ -122,5 +146,20 @@ impl Segmenter {
             });
         }
         None
+    }
+
+    pub fn preview(&mut self) -> Option<AudioJob> {
+        // Reuse the active segment ID so the final decode can replace the draft.
+        if self.quiet != 0 || self.voiced.saturating_sub(self.last_preview) < 12_800 {
+            return None;
+        }
+        let speech_end = self.speech_end?;
+        self.last_preview = self.voiced;
+        Some(AudioJob {
+            segment: self.segment,
+            speech_ms: self.voiced as u64 / 16,
+            speech_end,
+            samples: self.audio.clone(),
+        })
     }
 }

@@ -4,18 +4,24 @@ import shutil
 import stat
 import sys
 import tempfile
+from http.client import HTTPException
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 
 MAX_MODEL_SIZE = 1024 * 1024 * 1024
+MAX_RECOGNIZER_SIZE = 3 * MAX_MODEL_SIZE
 MANIFEST = Path(__file__).with_name('model-sources.json')
 
 
 def checksum(path):
     with path.open('rb') as file:
         return hashlib.file_digest(file, 'sha256').hexdigest()
+
+
+def read_manifest():
+    return json.loads(MANIFEST.read_text(encoding='utf-8'))
 
 
 def extract_package(archive, staging, route):
@@ -50,27 +56,52 @@ def has_package_files(directory):
     )
 
 
-def download_model(url, candidate):
+def download_model(url, candidate, limit):
     with urlopen(url, timeout=30) as response, candidate.open('wb') as output:
         while chunk := response.read(1024 * 1024):
-            if output.tell() + len(chunk) > MAX_MODEL_SIZE:
+            if output.tell() + len(chunk) > limit:
                 raise ValueError(f'Model download exceeds size limit: {candidate.name}')
             output.write(chunk)
 
 
+def prepare_candidate(entry, candidate, source_directory):
+    file_name = entry['file']
+    limit = MAX_RECOGNIZER_SIZE if entry.get('tier') else MAX_MODEL_SIZE
+    if source_directory is not None:
+        source = source_directory / file_name
+        if source.stat().st_size > limit:
+            raise ValueError(f'Model import exceeds size limit: {file_name}')
+        shutil.copyfile(source, candidate)
+    else:
+        try:
+            download_model(entry['url'], candidate, limit)
+        except (OSError, HTTPException):
+            fallback = entry.get('mirror')
+            if not fallback:
+                raise
+            # Use the same pinned digest for the mirror even when the primary is unreachable.
+            if entry.get('runtime'):
+                fallback = Request(fallback, headers={'Accept': 'application/octet-stream'})
+            download_model(fallback, candidate, limit)
+    if checksum(candidate) != entry['sha256']:
+        raise ValueError(f'SHA-256 does not match the release manifest: {file_name}')
+
+
 def install_models(destination, source_directory=None, manifest=None, *, asr_model=None):
     if manifest is None:
-        manifest = json.loads(MANIFEST.read_text(encoding='utf-8'))
+        manifest = read_manifest()
     if asr_model is None:
-        asr_model = 'ggml-base.bin'
-    recognizers = {entry['file'] for entry in manifest if entry.get('asr')}
+        asr_model = 'low'
+    recognizers = {entry['tier'] for entry in manifest if 'tier' in entry}
     if recognizers and asr_model not in recognizers:
         raise ValueError('Unknown speech recognition model')
     destination.mkdir(parents=True, exist_ok=True)
-    for entry in manifest:
+    # Install everything needed for offline CPU recognition before the optional Vulkan backend.
+    for entry in sorted(manifest, key=lambda item: item.get('runtime') == 'gpu'):
         file_name, expected = entry['file'], entry['sha256']
         # Keep other installed presets untouched and share VAD and Argos across all presets.
-        if entry.get('asr') and file_name != asr_model:
+        tier = entry.get('tier')
+        if tier is not None and tier != asr_model:
             continue
         route = entry.get('route')
         installed = destination / ('argos/translate-' + '_'.join(route) if route else file_name)
@@ -85,18 +116,13 @@ def install_models(destination, source_directory=None, manifest=None, *, asr_mod
             staging = Path(directory)
             candidate = staging / file_name
             print(f'Preparing {file_name}', file=sys.stderr, flush=True)
-            if source_directory is not None:
-                shutil.copyfile(source_directory / file_name, candidate)
-            else:
-                try:
-                    download_model(entry['url'], candidate)
-                except OSError:
-                    if not entry.get('mirror'):
-                        raise
-                    # Use the same pinned digest for the mirror even when the primary is unreachable.
-                    download_model(entry['mirror'], candidate)
-            if checksum(candidate) != expected:
-                raise ValueError(f'SHA-256 does not match the release manifest: {file_name}')
+            try:
+                prepare_candidate(entry, candidate, source_directory)
+            except (OSError, ValueError, HTTPException):
+                if entry.get('runtime') != 'gpu':
+                    raise
+                print('Vulkan runtime unavailable. CPU recognition files are ready.', file=sys.stderr, flush=True)
+                continue
 
             if not route:
                 candidate.replace(installed)

@@ -1,24 +1,65 @@
 [
   {
-    "file": "ggml-base.bin",
-    "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-    "mirror": "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-    "sha256": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
-    "asr": true
+    "file": "Qwen3-ASR-0.6B-Q8_0.gguf",
+    "url": "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/b98bf4381df3b400b929dcaff0dc83b6dafe221b/Qwen3-ASR-0.6B-Q8_0.gguf",
+    "mirror": "https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/b98bf4381df3b400b929dcaff0dc83b6dafe221b/Qwen3-ASR-0.6B-Q8_0.gguf",
+    "sha256": "05c9e10cecb37f6fc0cac0e786195dba82f12c15021f0b8a09473dbf3b6f090d",
+    "tier": "low",
+    "role": "weights"
   },
   {
-    "file": "ggml-small.bin",
-    "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
-    "mirror": "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
-    "sha256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
-    "asr": true
+    "file": "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+    "url": "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/b98bf4381df3b400b929dcaff0dc83b6dafe221b/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+    "mirror": "https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/b98bf4381df3b400b929dcaff0dc83b6dafe221b/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+    "sha256": "3b5e371a03e7d14bc1b5a66f38ff3c5eec3a99b3f96deb72b3814da9adafb16d",
+    "tier": "low",
+    "role": "projector"
   },
   {
-    "file": "ggml-large-v3-turbo-q5_0.bin",
-    "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-    "mirror": "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-    "sha256": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
-    "asr": true
+    "file": "Qwen3-ASR-0.6B-BF16.gguf",
+    "url": "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/b98bf4381df3b400b929dcaff0dc83b6dafe221b/Qwen3-ASR-0.6B-BF16.gguf",
+    "mirror": "https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/b98bf4381df3b400b929dcaff0dc83b6dafe221b/Qwen3-ASR-0.6B-BF16.gguf",
+    "sha256": "17bee7d9d2320b169f0ec5466567962df307640fbc5f122a41b4156cc7e290fe",
+    "tier": "medium",
+    "role": "weights"
+  },
+  {
+    "file": "mmproj-Qwen3-ASR-0.6B-BF16.gguf",
+    "url": "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/b98bf4381df3b400b929dcaff0dc83b6dafe221b/mmproj-Qwen3-ASR-0.6B-BF16.gguf",
+    "mirror": "https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/b98bf4381df3b400b929dcaff0dc83b6dafe221b/mmproj-Qwen3-ASR-0.6B-BF16.gguf",
+    "sha256": "64b9f36d7696ef6bab23c57350b96eaf076b0bfac10e1d431c160f5e0be66407",
+    "tier": "medium",
+    "role": "projector"
+  },
+  {
+    "file": "Qwen3-ASR-1.7B-Q8_0.gguf",
+    "url": "https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/36a678687ba7d07a74ca70ccb0e36902e005fb80/Qwen3-ASR-1.7B-Q8_0.gguf",
+    "mirror": "https://hf-mirror.com/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/36a678687ba7d07a74ca70ccb0e36902e005fb80/Qwen3-ASR-1.7B-Q8_0.gguf",
+    "sha256": "58e22d0532d4eacaf034cfac17a6fed159f37c41390c710186783be439d1fc57",
+    "tier": "high",
+    "role": "weights"
+  },
+  {
+    "file": "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
+    "url": "https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/36a678687ba7d07a74ca70ccb0e36902e005fb80/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
+    "mirror": "https://hf-mirror.com/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/36a678687ba7d07a74ca70ccb0e36902e005fb80/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
+    "sha256": "46c1d533af3f354ceb37ce855dbceff7da7fa7cf1e6a523df3b13440bd164c0d",
+    "tier": "high",
+    "role": "projector"
+  },
+  {
+    "file": "llama-b12606-bin-win-cpu-x64.zip",
+    "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12606/llama-b12606-bin-win-cpu-x64.zip",
+    "mirror": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/775213631",
+    "sha256": "425eeb2a94a9600dadf369a7c9c7dd0141948921efc0fa9ec7872970fffc845d",
+    "runtime": "cpu"
+  },
+  {
+    "file": "llama-b12606-bin-win-vulkan-x64.zip",
+    "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12606/llama-b12606-bin-win-vulkan-x64.zip",
+    "mirror": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/775216224",
+    "sha256": "76e3c7df27b892bff158bf46f30c3a01aff7ff20a05830d6f492721f9ebc136b",
+    "runtime": "gpu"
   },
   {
     "file": "ggml-silero-v6.2.0.bin",

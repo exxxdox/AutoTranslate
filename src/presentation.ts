@@ -1,8 +1,9 @@
 export type Subtitle = {
   text: string
-  stage: 'final' | 'clear'
+  stage: 'draft' | 'final' | 'clear'
   session: number
   segment: number
+  revision?: number
 }
 
 export type SubtitleRoll = { latest: Subtitle; visible: readonly Subtitle[] }
@@ -10,16 +11,26 @@ export type SubtitleRoll = { latest: Subtitle; visible: readonly Subtitle[] }
 const MAX_VISIBLE_SUBTITLES = 3
 
 export function nextSubtitle(current: Subtitle, incoming: Subtitle): Subtitle {
-  // Ignore provisional events from runtimes that predate final-only subtitles.
-  if (incoming.stage !== 'final' && incoming.stage !== 'clear') return current
+  // Older preview messages have no revision ordering and cannot overwrite streamed text.
+  if (incoming.stage !== 'draft' && incoming.stage !== 'final' && incoming.stage !== 'clear') return current
   // Prevent a late reply from putting expired text back in the overlay.
   const order = incoming.session - current.session || incoming.segment - current.segment
   if (order !== 0) return order > 0 ? incoming : current
-  return incoming.stage === 'clear' && current.stage === 'final' ? incoming : current
+  if (current.stage === 'clear') return current
+  if (incoming.stage === 'clear') return incoming
+  const revision = (incoming.revision ?? 0) - (current.revision ?? 0)
+  return revision > 0 || (revision === 0 && current.stage === 'draft' && incoming.stage === 'final') ? incoming : current
 }
 
 export function rollSubtitles(current: SubtitleRoll, incoming: Subtitle): SubtitleRoll {
   const latest = nextSubtitle(current.latest, incoming)
+  if (incoming.stage !== 'clear') {
+    const existing = current.visible.find(line => line.session === incoming.session && line.segment === incoming.segment)
+    if (existing) {
+      if (nextSubtitle(existing, incoming) === existing) return current
+      return { latest, visible: current.visible.map(line => line === existing ? incoming : line) }
+    }
+  }
   if (latest === current.latest) return current
   if (latest.stage === 'clear') return { latest, visible: [] }
 

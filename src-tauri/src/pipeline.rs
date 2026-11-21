@@ -1,4 +1,4 @@
-use crate::asr::{self, Acceleration, AsrModel, Backend};
+use crate::asr::{Acceleration, Asr, AsrModel, Backend, Recognition};
 use crate::core::{AudioJob, Gate, Queue, Segmenter};
 use crate::timing::SegmentClock;
 use crate::translation::{TranslationError, Translator};
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
-use whisper_rs::{WhisperState, WhisperVadContext, WhisperVadContextParams};
+use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
 
 const TICK: Duration = Duration::from_millis(25);
 const FRAME: usize = 1600;
@@ -22,6 +22,7 @@ pub struct Subtitle {
     pub stage: &'static str,
     pub session: u64,
     pub segment: u64,
+    pub revision: u64,
 }
 
 impl Subtitle {
@@ -31,6 +32,7 @@ impl Subtitle {
             stage: "clear",
             session,
             segment,
+            revision: 0,
         }
     }
 }
@@ -38,14 +40,15 @@ impl Subtitle {
 pub enum Event {
     Subtitle(Subtitle, Option<SegmentClock>),
     Running(Backend, Option<&'static str>),
-    DetectedLanguage(Option<&'static str>),
+    DetectedLanguage(Option<String>),
 }
 
 struct Job<T> {
     session: u64,
     segment: u64,
+    revision: u64,
     deadline: Instant,
-    clock: SegmentClock,
+    clock: Option<SegmentClock>,
     data: T,
 }
 
@@ -54,6 +57,7 @@ impl<T> Job<T> {
         Job {
             session: self.session,
             segment: self.segment,
+            revision: self.revision,
             deadline: self.deadline,
             clock: self.clock,
             data,
@@ -66,16 +70,13 @@ impl<T> Job<T> {
 }
 
 struct Text {
-    language: &'static str,
+    language: String,
     value: String,
 }
 
 enum Output {
     Text(Job<String>),
-    DetectedLanguage {
-        session: u64,
-        language: &'static str,
-    },
+    DetectedLanguage { session: u64, language: String },
     Warning(&'static str),
     CpuFallback,
     Restart,
@@ -110,18 +111,13 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         stop,
         session,
     } = inputs;
-    let asr_path = model_dir.join(asr_model.filename());
-    if !asr_path.is_file() {
-        return Err("asr_model_missing");
-    }
     let vad_path = model_dir.join(VAD_MODEL);
     let vad_bytes = vad_path.to_str().ok_or("model_missing")?;
     if !vad_path.is_file() {
         return Err("model_missing");
     }
-    let threads = asr_threads();
-    let (mut engine, mut backend, mut acceleration_warning) =
-        asr::open(&asr_path, threads, acceleration)?;
+    let (engine, mut backend, mut acceleration_warning) =
+        Asr::start(worker, model_dir, asr_model, acceleration, stop)?;
     let mut vad_params = WhisperVadContextParams::default();
     vad_params.set_n_threads(1);
     let mut vad = WhisperVadContext::new(vad_bytes, vad_params).map_err(|_| "asr_failed")?;
@@ -170,19 +166,9 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
             }
         });
         let output = output_tx.clone();
-        let source = (asr_path.as_path(), backend);
+        let source = (worker, model_dir, asr_model, backend);
         let queues = (&asr_jobs, &translation_jobs);
-        scope.spawn(move || {
-            recognize(
-                &mut engine,
-                source,
-                queues.0,
-                queues.1,
-                stop,
-                session,
-                output,
-            )
-        });
+        scope.spawn(move || recognize(engine, source, queues.0, queues.1, stop, session, output));
         scope.spawn(|| {
             translate(
                 translator,
@@ -237,16 +223,22 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     {
                         let now = Instant::now();
                         let expiry = job.deadline.min(now + Duration::from_secs(4));
-                        if gate.accept(job.session, job.segment, now, expiry) {
+                        if gate.accept_revision(job.session, job.segment, job.revision, now, expiry)
+                        {
                             visible_segment = job.segment;
                             emit(Event::Subtitle(
                                 Subtitle {
                                     text: job.data,
-                                    stage: "final",
+                                    stage: if job.clock.is_some() {
+                                        "final"
+                                    } else {
+                                        "draft"
+                                    },
                                     session: active_session,
                                     segment: visible_segment,
+                                    revision: job.revision,
                                 },
-                                Some(job.clock),
+                                job.clock,
                             ));
                         }
                     }
@@ -303,26 +295,34 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     .rev()
                     .take(3)
                     .any(|value| *value >= 0.5);
+                let final_audio = segmenter.push(frame, speech, packet.timestamp);
+                let is_final = final_audio.is_some();
                 if let Some(AudioJob {
                     segment,
                     speech_ms,
                     speech_end,
                     samples,
-                }) = segmenter.push(frame, speech, packet.timestamp)
+                }) = final_audio.or_else(|| segmenter.preview())
                 {
-                    asr_jobs.lock().unwrap().push(Job {
-                        session: active_session,
-                        segment,
-                        deadline: packet.timestamp + Duration::from_secs(6),
-                        clock: SegmentClock::new(
-                            active_session,
+                    enqueue(
+                        &asr_jobs,
+                        Job {
+                            session: active_session,
                             segment,
-                            speech_ms,
-                            speech_end,
-                            Instant::now(),
-                        ),
-                        data: samples,
-                    });
+                            revision: 0,
+                            deadline: packet.timestamp + Duration::from_secs(6),
+                            clock: is_final.then(|| {
+                                SegmentClock::new(
+                                    active_session,
+                                    segment,
+                                    speech_ms,
+                                    speech_end,
+                                    Instant::now(),
+                                )
+                            }),
+                            data: samples,
+                        },
+                    );
                 }
             }
             if result.is_err() {
@@ -336,82 +336,140 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
     })
 }
 
+fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) {
+    let mut queue = queue.lock().unwrap();
+    // A partial update can replace queued work for this row, but cannot evict a final job.
+    queue.retain(|pending| {
+        pending.session != job.session || pending.segment != job.segment || pending.clock.is_some()
+    });
+    if job.clock.is_some() {
+        queue.push(job);
+    } else {
+        queue.push_if_space(job);
+    }
+}
+
 fn recognize(
-    state: &mut WhisperState,
-    (asr_path, mut backend): (&Path, Backend),
+    mut engine: Asr,
+    (worker, models, model, mut backend): (&Path, &Path, AsrModel, Backend),
     jobs: &Mutex<Queue<Job<Vec<f32>>>>,
     translation: &Mutex<Queue<Job<Text>>>,
     stop: &AtomicBool,
     session: &AtomicU64,
     output: mpsc::Sender<Output>,
 ) {
-    let threads = asr_threads();
+    let mut revision = 0;
+    let mut last_detection = None::<(u64, String)>;
+    let mut last_draft = None::<(u64, u64, Text)>;
     while !stop.load(Relaxed) {
-        let job = jobs.lock().unwrap().pop();
-        let Some(mut job) = job else {
+        let Some(mut job) = jobs.lock().unwrap().pop() else {
             thread::sleep(TICK);
             continue;
         };
         if !job.live(session) {
             continue;
         }
+        let mut clock = job.clock.take();
+        let is_final = clock.is_some();
         let decode_start = Instant::now();
-        let mut decoded = state.full(asr::params_for("auto", threads), &job.data);
-        if decoded.is_err() && backend == Backend::Gpu && !stop.load(Relaxed) {
-            match asr::open(asr_path, threads, Acceleration::Cpu) {
-                Ok((cpu, _, _)) => {
-                    *state = cpu;
+        let mut publish = |result: Recognition, settled: bool| {
+            if !job.live(session) {
+                return;
+            }
+            let Some(language) = result.language else {
+                return;
+            };
+            if !last_detection
+                .as_ref()
+                .is_some_and(|(generation, last)| *generation == job.session && *last == language)
+            {
+                last_detection = Some((job.session, language.clone()));
+                let _ = output.send(Output::DetectedLanguage {
+                    session: job.session,
+                    language: language.clone(),
+                });
+            }
+            if !SUPPORTED_LANGUAGES.contains(&language.as_str()) {
+                if settled {
+                    let _ = output.send(Output::Warning("unsupported_language"));
+                }
+                return;
+            }
+            let value = result.text.trim();
+            if value.is_empty() {
+                return;
+            }
+            let finalized = settled && is_final;
+            if let Some((generation, segment, previous)) = &last_draft
+                && *generation == job.session
+                && *segment == job.segment
+            {
+                // A longer audio window starts decoding from the beginning. Keep the
+                // old line until the new hypothesis catches up or the window finishes.
+                if (!settled && value.chars().count() < previous.value.chars().count())
+                    || (!finalized && language == previous.language && value == previous.value)
+                {
+                    return;
+                }
+            }
+            revision += 1;
+            let text = Text {
+                language,
+                value: value.to_owned(),
+            };
+            last_draft = Some((
+                job.session,
+                job.segment,
+                Text {
+                    language: text.language.clone(),
+                    value: text.value.clone(),
+                },
+            ));
+            let mut final_clock = if finalized { clock.take() } else { None };
+            if let Some(clock) = &mut final_clock {
+                clock.recognized(decode_start, Instant::now());
+            }
+            enqueue(
+                translation,
+                Job {
+                    session: job.session,
+                    segment: job.segment,
+                    revision,
+                    deadline: job.deadline,
+                    clock: final_clock,
+                    data: text,
+                },
+            );
+        };
+        let mut result = engine.decode(&job.data, stop, |draft| publish(draft, false));
+        if result.is_err() && backend == Backend::Gpu && !stop.load(Relaxed) {
+            // Release GPU resources before attempting to restart on CPU.
+            drop(engine);
+            match Asr::start(worker, models, model, Acceleration::Cpu, stop) {
+                Ok((replacement, _, _)) => {
+                    engine = replacement;
                     backend = Backend::Cpu;
                     let _ = output.send(Output::CpuFallback);
-                    if job.live(session) {
-                        decoded = state.full(asr::params_for("auto", threads), &job.data);
+                    if !job.live(session) {
+                        continue;
                     }
+                    result = engine.decode(&job.data, stop, |draft| publish(draft, false));
                 }
-                Err(code) => {
-                    let _ = output.send(Output::Failed(code));
+                Err(error) => {
+                    let _ = output.send(Output::Failed(error));
                     break;
                 }
             }
         }
-        if decoded.is_err() {
-            let _ = output.send(Output::Warning("asr_failed"));
-            continue;
+        match result {
+            Ok(result) => publish(result, true),
+            Err(error) if !stop.load(Relaxed) => {
+                let _ = output.send(Output::Failed(error));
+                break;
+            }
+            Err(_) => break,
         }
-        if !job.live(session) {
-            continue;
-        }
-        let Some(language) = whisper_rs::get_lang_str(state.full_lang_id_from_state()) else {
-            let _ = output.send(Output::Warning("asr_failed"));
-            continue;
-        };
-        // Report the ASR result even when this language has no subtitle route.
-        let _ = output.send(Output::DetectedLanguage {
-            session: job.session,
-            language,
-        });
-        if !SUPPORTED_LANGUAGES.contains(&language) {
-            let _ = output.send(Output::Warning("unsupported_language"));
-            continue;
-        }
-        let value = state
-            .as_iter()
-            .filter_map(|segment| segment.to_str_lossy().ok())
-            .map(|segment| segment.trim().to_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if value.is_empty() || !job.live(session) {
-            continue;
-        }
-        job.clock.recognized(decode_start, Instant::now());
-        translation
-            .lock()
-            .unwrap()
-            .push(job.with_data(Text { language, value }));
     }
-}
-
-fn asr_threads() -> usize {
-    thread::available_parallelism().map_or(2, |available| available.get().clamp(1, 4))
 }
 
 fn translate(
@@ -434,8 +492,10 @@ fn translate(
             continue;
         }
         let translation_start = Instant::now();
-        let translated = translator.translate(job.data.language, &job.data.value, stop);
-        job.clock.translated(translation_start, Instant::now());
+        let translated = translator.translate(&job.data.language, &job.data.value, stop);
+        if let Some(clock) = &mut job.clock {
+            clock.translated(translation_start, Instant::now());
+        }
         match translated {
             Ok(text) if !text.trim().is_empty() && job.live(session) => {
                 let _ = output.send(Output::Warning(""));
@@ -554,7 +614,7 @@ mod tests {
             match std::env::var("AUTOTRANSLATE_SMOKE_ACCELERATION").as_deref() {
                 Ok("gpu") => (Acceleration::Auto, Backend::Gpu, None),
                 // Launch this case with the Vulkan driver hidden from the test process.
-                Ok("fallback") => (Acceleration::Gpu, Backend::Cpu, Some("gpu_unavailable")),
+                Ok("fallback") => (Acceleration::Gpu, Backend::Cpu, Some("gpu_fallback")),
                 _ => (Acceleration::Cpu, Backend::Cpu, None),
             };
         let stop = AtomicBool::new(false);
@@ -593,11 +653,17 @@ mod tests {
                 let deadline = Instant::now() + Duration::from_secs(25);
                 let mut chinese = false;
                 let mut detected_english = false;
+                let mut streamed = false;
                 while let Ok(event) =
                     receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 {
                     match event {
-                        Event::DetectedLanguage(Some("en")) => detected_english = true,
+                        Event::DetectedLanguage(Some(language)) if language == "en" => {
+                            detected_english = true
+                        }
+                        Event::Subtitle(subtitle, None) if subtitle.stage == "draft" => {
+                            streamed |= !subtitle.text.trim().is_empty();
+                        }
                         Event::Subtitle(subtitle, clock) if subtitle.stage == "final" => {
                             let timing = clock
                                 .ok_or("Final subtitle is missing stage timings")?
@@ -636,9 +702,11 @@ mod tests {
                     }
                 }
                 played.join().unwrap()?;
-                (chinese && detected_english)
+                (chinese && detected_english && streamed)
                     .then_some(())
-                    .ok_or_else(|| "Expected detected English and a final Chinese subtitle from the known audio".into())
+                    .ok_or_else(|| {
+                        "Expected detected English plus draft and final Chinese subtitles".into()
+                    })
             })();
             stop.store(true, Relaxed);
             pipeline.join().unwrap().expect("real pipeline");
