@@ -1,8 +1,12 @@
 use serde::Serialize;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Performance::{
     PDH_CSTATUS_NO_INSTANCE, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
     PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_NO_DATA, PdhAddEnglishCounterW,
@@ -10,7 +14,7 @@ use windows::Win32::System::Performance::{
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::PCWSTR;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,6 +85,46 @@ fn memory_mb() -> u64 {
     }
 }
 
+fn pid_from_instance(name: &str) -> Option<u32> {
+    name.strip_prefix("pid_")?.split('_').next()?.parse().ok()
+}
+
+fn process_tree(root: u32) -> HashSet<u32> {
+    let mut edges = Vec::new();
+    // SAFETY: the snapshot is closed before returning and the entry buffer is initialized.
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return HashSet::from([root]);
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                edges.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    let mut tree = HashSet::from([root]);
+    // Repeatedly add children so the sidecar's own children (the ASR server) are included.
+    loop {
+        let before = tree.len();
+        for &(pid, parent) in &edges {
+            if tree.contains(&parent) {
+                tree.insert(pid);
+            }
+        }
+        if tree.len() == before {
+            return tree;
+        }
+    }
+}
+
 struct Sampler {
     query: Option<PDH_HQUERY>,
     counter: Option<PDH_HCOUNTER>,
@@ -97,12 +141,9 @@ impl Sampler {
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
                 false
             } else {
-                // Wildcard instances cover every engine/LUID the process allocates on.
-                let path = HSTRING::from(format!(
-                    r"\GPU Process Memory(pid_{}*)\Local Usage",
-                    std::process::id()
-                ));
-                PdhAddEnglishCounterW(query, PCWSTR::from_raw(path.as_ptr()), 0, &mut counter) == 0
+                // Every process is collected once; vram_mb keeps only this app's process tree.
+                let path = windows::core::w!(r"\GPU Process Memory(*)\Local Usage");
+                PdhAddEnglishCounterW(query, path, 0, &mut counter) == 0
             }
         };
         Self {
@@ -115,6 +156,7 @@ impl Sampler {
 
     fn vram_mb(&self) -> Option<u64> {
         let (query, counter) = (self.query?, self.counter?);
+        let tree = process_tree(std::process::id());
         // SAFETY: handles were created by PDH; the returned array is read only inside its buffer.
         unsafe {
             if PdhCollectQueryData(query) != 0 {
@@ -148,8 +190,14 @@ impl Sampler {
             );
             let total: f64 = items
                 .iter()
-                .filter(|item| item.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA)
-                .map(|item| item.FmtValue.Anonymous.doubleValue)
+                .filter_map(|item| {
+                    if item.FmtValue.CStatus != PDH_CSTATUS_VALID_DATA {
+                        return None;
+                    }
+                    let pid = pid_from_instance(&item.szName.to_string().ok()?)?;
+                    tree.contains(&pid)
+                        .then_some(item.FmtValue.Anonymous.doubleValue)
+                })
                 .sum();
             Some((total / (1024.0 * 1024.0)).round() as u64)
         }
@@ -194,6 +242,17 @@ mod tests {
         // One second of CPU time over one second on four cores is a quarter of the machine.
         assert_eq!(cpu_percent((0, start), 10_000_000, now, 4.0), 25.0);
         assert_eq!(cpu_percent((5, start), 5, now, 4.0), 0.0);
+    }
+
+    #[test]
+    fn gpu_instance_names_map_back_to_process_ids() {
+        assert_eq!(
+            pid_from_instance("pid_1234_luid_0x00000000_0x0000A5C4_phys_0"),
+            Some(1234)
+        );
+        assert_eq!(pid_from_instance("pid_12"), Some(12));
+        assert_eq!(pid_from_instance("nonlocal_usage"), None);
+        assert_eq!(pid_from_instance("pid_bad_x"), None);
     }
 
     #[test]
