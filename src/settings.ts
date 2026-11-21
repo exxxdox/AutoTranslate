@@ -20,7 +20,6 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
             <option value="zh-CN" lang="zh-CN">简体中文</option>
             <option value="en" lang="en">English</option>
           </select>
-          <button id="quit" class="button" type="button" data-copy="exit"></button>
         </div>
       </header>
       <main class="grid gap-2 pt-2 pb-1">
@@ -38,17 +37,19 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
                 <dt class="muted" data-copy="supportedLanguages"></dt>
                 <dd id="supported-languages"></dd>
               </div>
-              <div class="flex flex-wrap gap-x-1.5">
-                <dt class="muted" data-copy="memory"></dt>
-                <dd id="usage-memory" class="font-medium tabular-nums"></dd>
-              </div>
-              <div class="flex flex-wrap gap-x-1.5">
-                <dt class="muted" data-copy="vram"></dt>
-                <dd id="usage-vram" class="font-medium tabular-nums"></dd>
-              </div>
-              <div class="flex flex-wrap gap-x-1.5">
-                <dt class="muted" data-copy="cpu"></dt>
-                <dd id="usage-cpu" class="font-medium tabular-nums"></dd>
+              <div class="flex flex-wrap gap-x-3 gap-y-1">
+                <div class="flex gap-x-1.5 whitespace-nowrap">
+                  <dt class="muted" data-copy="memory"></dt>
+                  <dd id="usage-memory" class="font-medium tabular-nums"></dd>
+                </div>
+                <div class="flex gap-x-1.5 whitespace-nowrap">
+                  <dt class="muted" data-copy="vram"></dt>
+                  <dd id="usage-vram" class="font-medium tabular-nums"></dd>
+                </div>
+                <div class="flex gap-x-1.5 whitespace-nowrap">
+                  <dt class="muted" data-copy="cpu"></dt>
+                  <dd id="usage-cpu" class="font-medium tabular-nums"></dd>
+                </div>
               </div>
             </dl>
           </div>
@@ -74,8 +75,8 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
                 </select>
                 <p id="asr-model-help" class="muted text-xs" data-copy="asrModelHelp"></p>
               </div>
-              <input id="model-path" class="control w-full" type="text" readonly
-                aria-labelledby="model-title" aria-describedby="model-help" />
+              <p id="model-path" class="muted break-all text-xs"
+                aria-labelledby="model-title" aria-describedby="model-help"></p>
               <div class="mt-1.5 grid gap-1.5">
                 <p id="model-help" class="muted text-xs" data-copy="modelHelp"></p>
                 <div class="flex flex-wrap gap-2">
@@ -152,7 +153,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const byId = <T extends HTMLElement>(id: string) => root.querySelector<T>(`#${id}`)!
   const language = byId<HTMLSelectElement>('locale')
   const device = byId<HTMLSelectElement>('device')
-  const modelPath = byId<HTMLInputElement>('model-path')
+  const modelPath = byId('model-path')
   const asrModel = byId<HTMLSelectElement>('asr-model')
   const fontSize = byId<HTMLInputElement>('font-size')
   const opacity = byId<HTMLInputElement>('opacity')
@@ -161,7 +162,6 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const toggle = byId<HTMLButtonElement>('toggle')
   const refresh = byId<HTMLButtonElement>('refresh')
   const download = byId<HTMLButtonElement>('download')
-  const quit = byId<HTMLButtonElement>('quit')
   const downloadProgress = byId('download-progress')
   const downloadBar = byId('download-bar')
   const downloadStatus = byId('download-status')
@@ -190,7 +190,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   let monitors: Option[] = []
   let locale = getLocale(settings.locale, navigator.language)
   let actionError: string | null = null
-  let pending: 'loading' | 'toggle' | 'refresh' | 'download' | 'quit' | null = desktop ? 'loading' : null
+  let pending: 'loading' | 'toggle' | 'refresh' | 'download' | null = desktop ? 'loading' : null
   let lastSave = Promise.resolve(true)
   let statusRevision = 0
   let timingRevision = 0
@@ -235,7 +235,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
       ? `${modelProgress.file}${percent === null ? '' : ` · ${percent}%`}`
       : message('downloading')
 
-    toggle.disabled = refresh.disabled = quit.disabled = !desktop || pending !== null
+    toggle.disabled = refresh.disabled = !desktop || pending !== null
     download.disabled = asrModel.disabled = acceleration.disabled = !desktop || pending !== null || active
     for (const control of fixedInputs) control.disabled = pending === 'loading'
   }
@@ -244,7 +244,6 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     locale = getLocale(settings.locale, navigator.language)
     document.documentElement.lang = locale
     for (const element of translatedNodes) element.textContent = message(element.dataset.copy as CopyKey)
-    modelPath.placeholder = message('modelPlaceholder')
     showOptions(device, devices, 'defaultDevice', settings.deviceId)
     showOptions(monitor, monitors, 'defaultMonitor', settings.monitor)
     renderStatus()
@@ -282,8 +281,8 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
 
   function renderValues() {
     language.value = settings.locale ? getLocale(settings.locale, navigator.language) : ''
-    modelPath.value = modelDirectory
-    modelPath.title = modelPath.value
+    modelPath.textContent = modelDirectory
+    modelPath.title = modelDirectory
     asrModel.value = settings.asrModel
     acceleration.value = settings.acceleration
     fontSize.value = String(settings.fontSize)
@@ -388,10 +387,6 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     modelProgress = null
     void run('download', prepareModels)
   })
-  quit.addEventListener('click', () => void run('quit', async () => {
-    await lastSave
-    await invoke('quit')
-  }))
 
   renderValues()
   if (!desktop) return

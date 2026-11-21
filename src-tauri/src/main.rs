@@ -457,11 +457,6 @@ fn quit_app(app: &AppHandle) {
     app.exit(0);
 }
 
-#[tauri::command]
-async fn quit(app: AppHandle) {
-    let _ = tauri::async_runtime::spawn_blocking(move || quit_app(&app)).await;
-}
-
 fn show_settings(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("settings") {
         let _ = window.unminimize();
@@ -542,8 +537,7 @@ fn main() {
             get_subtitle,
             get_timing,
             start,
-            stop,
-            quit
+            stop
         ])
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
