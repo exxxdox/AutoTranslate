@@ -47,7 +47,9 @@ export const defaults: Settings = {
   acceleration: 'auto',
 }
 
-export function setSubtitleStyle(target: HTMLElement, { fontSize, opacity }: Settings) {
+export function setSubtitleStyle(target: HTMLElement, { fontSize, opacity, position }: Settings) {
+  // Pass the same subtitle settings to the overlay and the live preview.
   target.style.setProperty('--subtitle-size', `${fontSize}px`)
   target.style.setProperty('--subtitle-opacity', String(opacity))
+  target.style.setProperty('--subtitle-position', `${position}%`)
 }

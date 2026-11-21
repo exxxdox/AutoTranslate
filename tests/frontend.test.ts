@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { formatSpeechLanguages, getLocale, nextSubtitle, rollSubtitles, type Subtitle, type SubtitleRoll } from '../src/presentation.ts'
-import { defaults } from '../src/desktop.ts'
+import { defaults, setSubtitleStyle } from '../src/desktop.ts'
 
 const final = { session: 2, segment: 5, stage: 'final', text: '我不会去。' } satisfies Subtitle
 
@@ -83,6 +83,17 @@ test('the chosen settings language overrides the system language', () => {
 
 test('recognition defaults to automatic acceleration', () => {
   assert.equal(defaults.acceleration, 'auto')
+})
+
+test('the subtitle preview and overlay share size, opacity and vertical position', () => {
+  const properties = new Map<string, string>()
+  const target = { style: { setProperty: properties.set.bind(properties) } } as unknown as HTMLElement
+  setSubtitleStyle(target, { ...defaults, fontSize: 64, opacity: 0, position: 100 })
+  assert.deepEqual(Object.fromEntries(properties), {
+    '--subtitle-size': '64px',
+    '--subtitle-opacity': '0',
+    '--subtitle-position': '100%',
+  })
 })
 
 test('recognition defaults to the low Qwen3-ASR preset', () => {

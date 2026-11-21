@@ -9,12 +9,7 @@ export async function renderOverlay(root: HTMLElement, desktop: boolean) {
   root.innerHTML = '<div class="overlay-subtitles" role="log" aria-label="中文字幕" aria-relevant="additions text"></div>'
   const list = root.querySelector('.overlay-subtitles')!
 
-  function applySettings(value: Settings) {
-    setSubtitleStyle(root, value)
-    root.style.setProperty('--subtitle-position', `${value.position}%`)
-  }
-
-  applySettings(defaults)
+  setSubtitleStyle(root, defaults)
   if (!desktop) return
 
   let current: SubtitleRoll = { latest: { text: '', stage: 'clear', session: -1, segment: -1 }, visible: [] }
@@ -67,7 +62,7 @@ export async function renderOverlay(root: HTMLElement, desktop: boolean) {
     listen<Subtitle>('subtitle', ({ payload }) => applySubtitle(payload)),
     listen<Settings>('settings', ({ payload }) => {
       receivedSettings = true
-      applySettings(payload)
+      setSubtitleStyle(root, payload)
     }),
   ])
 
@@ -75,6 +70,6 @@ export async function renderOverlay(root: HTMLElement, desktop: boolean) {
     invoke<Settings>('get_settings'),
     invoke<Subtitle>('get_subtitle'),
   ])
-  if (!receivedSettings) applySettings(settings)
+  if (!receivedSettings) setSubtitleStyle(root, settings)
   applySubtitle(subtitleSnapshot)
 }
