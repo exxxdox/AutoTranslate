@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { getLocale, nextSubtitle, type Subtitle } from '../src/presentation.ts'
+import { getLocale, nextSubtitle, rollSubtitles, type Subtitle, type SubtitleRoll } from '../src/presentation.ts'
 import { defaults } from '../src/desktop.ts'
 
 const final = { session: 2, segment: 5, stage: 'final', text: '我不会去。' } satisfies Subtitle
@@ -21,6 +21,29 @@ test('a clear event ends the subtitle and rejects a duplicate result', () => {
   const clear = { ...final, stage: 'clear', text: '' } satisfies Subtitle
   assert.equal(nextSubtitle(final, clear), clear)
   assert.equal(nextSubtitle(clear, final), clear)
+})
+
+test('new subtitles keep up to three segments in reading order', () => {
+  const empty: SubtitleRoll = { latest: { ...final, segment: 0, stage: 'clear' }, visible: [] }
+  const lines = [5, 6, 7, 8].map(segment => ({ ...final, segment, text: String(segment) }))
+  let roll = rollSubtitles(empty, lines[0])
+  roll = rollSubtitles(roll, lines[1])
+  assert.deepEqual(roll.visible, lines.slice(0, 2))
+  roll = rollSubtitles(roll, lines[2])
+  const filled = rollSubtitles(roll, lines[3])
+  assert.deepEqual(filled.visible, lines.slice(1))
+  assert.equal(rollSubtitles(filled, lines[2]), filled)
+  assert.equal(rollSubtitles(filled, lines[3]), filled)
+})
+
+test('clearing or receiving a new session removes the old subtitle history', () => {
+  const existing: SubtitleRoll = { latest: final, visible: [final] }
+  const clear: Subtitle = { ...final, stage: 'clear', text: '' }
+  const cleared = rollSubtitles(existing, clear)
+  assert.deepEqual(cleared.visible, [])
+  assert.equal(rollSubtitles(cleared, final), cleared)
+  const newSession = { ...final, session: 3, segment: 1, text: '新的场景。' }
+  assert.deepEqual(rollSubtitles(existing, newSession).visible, [newSession])
 })
 
 test('the chosen settings language overrides the system language', () => {

@@ -105,19 +105,14 @@ body[data-view='overlay'] #app {
   pointer-events: none;
 }
 
-.overlay-text {
+.overlay-subtitles {
   position: absolute;
   inset-block-start: var(--subtitle-position, 90%);
   inset-inline-start: 50%;
   translate: -50% calc(0% - var(--subtitle-position, 90%));
+  display: grid;
+  justify-items: center;
+  gap: 0.25rem;
   width: max-content;
   max-width: 100%;
-  opacity: 0;
-  transition: opacity 140ms ease-out;
-}
-
-.overlay-text[data-visible='true'] { opacity: 1; }
-
-@media (prefers-reduced-motion: reduce) {
-  .overlay-text { transition: none; }
 }

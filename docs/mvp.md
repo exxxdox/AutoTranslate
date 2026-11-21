@@ -54,6 +54,6 @@ python -B -m unittest discover -s sidecar -v
 
 Rust 测试中的 `system_audio_reaches_chinese_subtitles` 会实际播放指定 WAV 并监听默认输出设备，默认跳过。执行前选择可正常播放的输出设备，设好 `AUTOTRANSLATE_SMOKE_MODELS`、`AUTOTRANSLATE_SMOKE_WORKER`、`AUTOTRANSLATE_SMOKE_WAV`，分别指向模型目录、翻译进程 EXE 和 whisper.cpp 的 `jfk.wav` 测试素材。运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml system_audio_reaches_chinese_subtitles -- --ignored`。
 
-MVP 已通过默认输出设备回放英语样本到中文字幕的实测。当前浮层在片段收尾后显示定稿，停止时清屏。NSIS 安装包已通过归档完整性校验，包含应用和 Argos 工作进程。
+MVP 已通过默认输出设备回放英语样本到中文字幕的实测。当前浮层滚动显示最近三条定稿，新字幕从底部加入，停止或超时后清屏。NSIS 安装包已通过归档完整性校验，包含应用和 Argos 工作进程。
 
 首版的 1–3 秒是普通对白定稿目标。在参考电脑上用实际影片验证字幕延迟、日语和韩语转译质量、拖动后的字幕恢复、耳机切换、多屏缩放与无边框全屏覆盖。
