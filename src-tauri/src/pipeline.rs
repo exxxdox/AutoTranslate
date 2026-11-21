@@ -14,7 +14,11 @@ use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
 const TICK: Duration = Duration::from_millis(25);
 const FRAME: usize = 1600;
 const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
-pub const SUPPORTED_LANGUAGES: [&str; 4] = ["zh", "en", "ja", "ko"];
+/// Qwen3-ASR languages that have a bundled Argos route (Filipino and Macedonian are excluded).
+pub const SUPPORTED_LANGUAGES: &[&str] = &[
+    "zh", "yue", "en", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th", "vi", "ja",
+    "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fa", "el", "hu", "ro",
+];
 
 #[derive(Clone, Serialize)]
 pub struct Subtitle {

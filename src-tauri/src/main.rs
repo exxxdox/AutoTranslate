@@ -56,7 +56,7 @@ struct Status {
     message: Option<&'static str>,
     backend: Option<Backend>,
     detected_language: Option<String>,
-    supported_languages: [&'static str; 4],
+    supported_languages: &'static [&'static str],
 }
 
 impl Default for Status {
@@ -630,7 +630,11 @@ mod tests {
         assert_eq!(idle["detectedLanguage"], serde_json::Value::Null);
         assert_eq!(
             idle["supportedLanguages"],
-            serde_json::json!(["zh", "en", "ja", "ko"])
+            serde_json::json!([
+                "zh", "yue", "en", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th",
+                "vi", "ja", "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fa", "el", "hu",
+                "ro"
+            ])
         );
 
         status.detected_language = Some("es".into());

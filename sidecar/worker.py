@@ -8,18 +8,30 @@ from pathlib import Path
 from models import install_models
 
 
-ROUTES = (('en', 'zh'), ('ja', 'en'), ('ko', 'en'))
+# Filipino and Macedonian are recognized by Qwen3-ASR but have no Argos package.
+SUPPORTED_LANGUAGES = frozenset({
+    'zh', 'yue', 'en', 'ar', 'de', 'fr', 'es', 'pt', 'id', 'it', 'ko', 'ru', 'th', 'vi',
+    'ja', 'tr', 'hi', 'ms', 'nl', 'sv', 'da', 'fi', 'pl', 'cs', 'fa', 'el', 'hu', 'ro',
+})
+HUB = ('en', 'zh')
 MAX_SUBTITLE_LENGTH = 4096
 
 
 def translate_subtitle(language, text, translate, simplify):
-    if language == 'zh':
-        return simplify(text)
-    if language in ('ja', 'ko'):
-        text = translate(text, language, 'en')
-    elif language != 'en':
+    if language not in SUPPORTED_LANGUAGES:
         raise LookupError('unsupported_language')
+    # Chinese transcripts, including Cantonese, only need traditional-to-simplified conversion.
+    if language in ('zh', 'yue'):
+        return simplify(text)
+    if language != 'en':
+        text = translate(text, language, 'en')
     return simplify(translate(text, 'en', 'zh'))
+
+
+def check_ready(routes):
+    # Only the hub is required at startup so a partially downloaded language still translates.
+    if HUB not in routes:
+        raise LookupError('missing_models')
 
 
 def serve(incoming, outgoing, translate, check_ready=lambda: None):
@@ -86,16 +98,14 @@ def main(packages_dir):
 
         routes = available_routes()
 
-        def check_ready():
-            if not set(ROUTES).issubset(routes):
-                raise LookupError('missing_models')
-
         def translate_route(text, source, target):
             if (source, target) not in routes:
                 raise LookupError('missing_models')
             return translate(text, source, target)
 
-        serve(sys.stdin, outgoing, lambda language, text: translate_subtitle(language, text, translate_route, simplify), check_ready)
+        serve(sys.stdin, outgoing,
+              lambda language, text: translate_subtitle(language, text, translate_route, simplify),
+              lambda: check_ready(routes))
 
 
 if __name__ == '__main__':

@@ -2,27 +2,50 @@ import io
 import json
 import unittest
 
-from worker import serve, translate_subtitle
+from worker import check_ready, serve, translate_subtitle
 
 
 class WorkerTest(unittest.TestCase):
-    def test_japanese_and_korean_pivot_through_english(self):
+    def test_non_english_speech_pivots_through_english(self):
         calls = []
 
         def translate(text, source, target):
             calls.append((text, source, target))
             return 'Hello' if target == 'en' else '妳好'
 
-        for language, text in [('ja', 'こんにちは'), ('ko', '안녕하세요')]:
+        for language, text in [('ja', 'こんにちは'), ('ko', '안녕하세요'), ('de', 'Guten Tag'), ('th', 'สวัสดี')]:
             calls.clear()
             self.assertEqual(translate_subtitle(language, text, translate, lambda text: text.replace('妳', '你')), '你好')
             self.assertEqual(calls, [(text, language, 'en'), ('Hello', 'en', 'zh')])
 
-    def test_mandarin_uses_only_the_simplifier(self):
-        self.assertEqual(translate_subtitle('zh', '測試', None, lambda _: '测试'), '测试')
+    def test_english_translates_directly(self):
+        calls = []
+
+        def translate(text, source, target):
+            calls.append((text, source, target))
+            return '你好'
+
+        self.assertEqual(translate_subtitle('en', 'Hello', translate, str), '你好')
+        self.assertEqual(calls, [('Hello', 'en', 'zh')])
+
+    def test_chinese_and_cantonese_use_only_the_simplifier(self):
+        for language in ('zh', 'yue'):
+            self.assertEqual(translate_subtitle(language, '測試', None, lambda _: '测试'), '测试')
+
+    def test_languages_without_an_argos_package_are_rejected(self):
+        for language in ('fil', 'mk', 'xx'):
+            with self.assertRaises(LookupError) as raised:
+                translate_subtitle(language, 'text', None, str)
+            self.assertEqual(raised.exception.args, ('unsupported_language',))
+
+    def test_readiness_needs_only_the_english_to_chinese_hub(self):
+        check_ready({('en', 'zh'), ('de', 'en')})
+        with self.assertRaises(LookupError) as raised:
+            check_ready({('ja', 'en')})
+        self.assertEqual(raised.exception.args, ('missing_models',))
 
     def test_worker_survives_failed_requests_and_frames_unicode(self):
-        incoming = io.StringIO('garbage\n{"id":3,"language":"fr","text":"bonjour"}\n'
+        incoming = io.StringIO('garbage\n{"id":3,"language":"mk","text":"здраво"}\n'
                                '{"id":4,"language":"ja","text":"こんばんは"}\n')
         outgoing = io.StringIO()
 
