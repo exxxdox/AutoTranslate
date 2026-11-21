@@ -50,12 +50,28 @@ def has_package_files(directory):
     )
 
 
-def install_models(destination, source_directory=None, manifest=None):
+def download_model(url, candidate):
+    with urlopen(url, timeout=30) as response, candidate.open('wb') as output:
+        while chunk := response.read(1024 * 1024):
+            if output.tell() + len(chunk) > MAX_MODEL_SIZE:
+                raise ValueError(f'Model download exceeds size limit: {candidate.name}')
+            output.write(chunk)
+
+
+def install_models(destination, source_directory=None, manifest=None, *, asr_model=None):
     if manifest is None:
         manifest = json.loads(MANIFEST.read_text(encoding='utf-8'))
+    if asr_model is None:
+        asr_model = 'ggml-base.bin'
+    recognizers = {entry['file'] for entry in manifest if entry.get('asr')}
+    if recognizers and asr_model not in recognizers:
+        raise ValueError('Unknown speech recognition model')
     destination.mkdir(parents=True, exist_ok=True)
     for entry in manifest:
         file_name, expected = entry['file'], entry['sha256']
+        # Keep other installed presets untouched and share VAD and Argos across all presets.
+        if entry.get('asr') and file_name != asr_model:
+            continue
         route = entry.get('route')
         installed = destination / ('argos/translate-' + '_'.join(route) if route else file_name)
         marker = installed / '.autotranslate-sha256'
@@ -72,11 +88,13 @@ def install_models(destination, source_directory=None, manifest=None):
             if source_directory is not None:
                 shutil.copyfile(source_directory / file_name, candidate)
             else:
-                with urlopen(entry['url'], timeout=30) as response, candidate.open('wb') as output:
-                    while chunk := response.read(1024 * 1024):
-                        if output.tell() + len(chunk) > MAX_MODEL_SIZE:
-                            raise ValueError(f'Model download exceeds size limit: {file_name}')
-                        output.write(chunk)
+                try:
+                    download_model(entry['url'], candidate)
+                except OSError:
+                    if not entry.get('mirror'):
+                        raise
+                    # Use the same pinned digest for the mirror even when the primary is unreachable.
+                    download_model(entry['mirror'], candidate)
             if checksum(candidate) != expected:
                 raise ValueError(f'SHA-256 does not match the release manifest: {file_name}')
 

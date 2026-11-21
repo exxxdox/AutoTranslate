@@ -55,3 +55,7 @@ test('the chosen settings language overrides the system language', () => {
 test('recognition defaults to automatic acceleration', () => {
   assert.equal(defaults.acceleration, 'auto')
 })
+
+test('recognition defaults to the lightweight Whisper Base preset', () => {
+  assert.equal(defaults.asrModel, 'low')
+})

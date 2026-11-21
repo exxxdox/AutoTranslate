@@ -103,13 +103,14 @@ if __name__ == '__main__':
     parser.add_argument('packages_dir', nargs='?', type=Path)
     parser.add_argument('--prepare-models', metavar='MODEL_ROOT', type=Path)
     parser.add_argument('--from-directory', metavar='MODEL_ARCHIVES', type=Path)
+    parser.add_argument('--asr-model', metavar='MODEL_FILE')
     args = parser.parse_args()
     if args.prepare_models and not args.packages_dir:
         try:
-            install_models(args.prepare_models, args.from_directory)
+            install_models(args.prepare_models, args.from_directory, asr_model=args.asr_model)
         except (OSError, ValueError) as error:
             sys.exit(str(error))
-    elif args.packages_dir and not (args.prepare_models or args.from_directory):
+    elif args.packages_dir and not (args.prepare_models or args.from_directory or args.asr_model is not None):
         main(args.packages_dir)
     else:
         parser.error('Provide either the local Argos packages directory or --prepare-models')

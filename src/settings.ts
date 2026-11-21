@@ -50,6 +50,15 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
         </section>
         <section class="section" aria-labelledby="model-title">
           <h2 id="model-title" data-copy="models" class="mb-2.5"></h2>
+          <div class="mb-3 grid gap-1.5">
+            <label for="asr-model" class="text-sm" data-copy="asrModel"></label>
+            <select id="asr-model" class="control w-full" aria-describedby="asr-model-help">
+              <option value="low" data-copy="asrModelLow"></option>
+              <option value="medium" data-copy="asrModelMedium"></option>
+              <option value="high" data-copy="asrModelHigh"></option>
+            </select>
+            <p id="asr-model-help" class="muted text-xs" data-copy="asrModelHelp"></p>
+          </div>
           <input id="model-path" class="control w-full" type="text" readonly
             aria-labelledby="model-title" aria-describedby="model-help" />
           <div class="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
@@ -112,6 +121,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const language = byId<HTMLSelectElement>('locale')
   const device = byId<HTMLSelectElement>('device')
   const modelPath = byId<HTMLInputElement>('model-path')
+  const asrModel = byId<HTMLSelectElement>('asr-model')
   const fontSize = byId<HTMLInputElement>('font-size')
   const opacity = byId<HTMLInputElement>('opacity')
   const position = byId<HTMLInputElement>('position')
@@ -167,8 +177,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     download.setAttribute('aria-busy', String(pending === 'download'))
 
     toggle.disabled = refresh.disabled = quit.disabled = !desktop || pending !== null
-    browse.disabled = download.disabled = !desktop || pending !== null || active
-    acceleration.disabled = !desktop || pending !== null || active
+    browse.disabled = download.disabled = asrModel.disabled = acceleration.disabled = !desktop || pending !== null || active
     for (const control of fixedInputs) control.disabled = pending === 'loading'
   }
 
@@ -206,6 +215,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     language.value = settings.locale ? getLocale(settings.locale, navigator.language) : ''
     modelPath.value = settings.modelDir ?? ''
     modelPath.title = modelPath.value
+    asrModel.value = settings.asrModel
     acceleration.value = settings.acceleration
     fontSize.value = String(settings.fontSize)
     opacity.value = String(Math.round(settings.opacity * 100))
@@ -279,6 +289,8 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   }
 
   async function pickModel(command: 'choose_model_dir' | 'prepare_models') {
+    // The downloader reads the preset and model folder from the saved settings.
+    if (command === 'prepare_models' && !(await lastSave || await saveSettings())) return
     const path = await invoke<string | null>(command)
     if (!path) return
     settings = { ...settings, modelDir: path }
@@ -292,6 +304,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     renderLanguage()
   })
   device.addEventListener('change', () => onChange({ deviceId: device.value || null }))
+  asrModel.addEventListener('change', () => onChange({ asrModel: asrModel.value as Settings['asrModel'] }))
   acceleration.addEventListener('change', () => onChange({ acceleration: acceleration.value as Settings['acceleration'] }))
   monitor.addEventListener('change', () => onChange({ monitor: monitor.value || null }))
   for (const slider of [fontSize, opacity, position]) slider.addEventListener('input', renderPreview)

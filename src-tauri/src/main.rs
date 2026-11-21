@@ -7,7 +7,7 @@ mod pipeline;
 mod timing;
 mod translation;
 
-use asr::{Acceleration, Backend};
+use asr::{Acceleration, AsrModel, Backend};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ use tauri_plugin_dialog::DialogExt;
 struct Settings {
     device_id: Option<String>,
     model_dir: Option<String>,
+    asr_model: AsrModel,
     font_size: u32,
     opacity: f32,
     position: u32,
@@ -36,6 +37,7 @@ impl Default for Settings {
         Self {
             device_id: None,
             model_dir: None,
+            asr_model: AsrModel::Low,
             font_size: 34,
             opacity: 0.75,
             position: 85,
@@ -43,6 +45,12 @@ impl Default for Settings {
             locale: None,
             acceleration: Acceleration::Auto,
         }
+    }
+}
+
+impl Settings {
+    fn model_directory<'a>(&'a self, default: &'a Path) -> &'a Path {
+        self.model_dir.as_deref().map(Path::new).unwrap_or(default)
     }
 }
 
@@ -106,6 +114,7 @@ fn save_settings(
         .map_err(|_| "settings_write_failed")?;
     if control.settings.device_id != settings.device_id
         || control.settings.model_dir != settings.model_dir
+        || control.settings.asr_model != settings.asr_model
         || control.settings.acceleration != settings.acceleration
     {
         stop_run(&app, &state, &mut control);
@@ -217,14 +226,26 @@ fn worker_path() -> Result<PathBuf, &'static str> {
 async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Application>();
-        if state.preparing_models.swap(true, Relaxed) {
-            return Err("model_setup_failed");
-        }
+        let (path, model) = {
+            let control = state.control.lock().unwrap();
+            // Downloads can replace weights, so they must not overlap an active recognizer.
+            if control.run.is_some() || state.preparing_models.swap(true, Relaxed) {
+                return Err("pipeline_busy");
+            }
+            (
+                control
+                    .settings
+                    .model_directory(&state.default_model_directory)
+                    .to_path_buf(),
+                control.settings.asr_model,
+            )
+        };
         let result = (|| {
-            let path = &state.default_model_directory;
             let status = translation::worker_command(&worker_path()?)
                 .arg("--prepare-models")
-                .arg(path)
+                .arg(&path)
+                .arg("--asr-model")
+                .arg(model.filename())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -235,7 +256,21 @@ async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
             }
             Ok(path.to_string_lossy().into_owned())
         })();
+        let mut control = state.control.lock().unwrap();
         state.preparing_models.store(false, Relaxed);
+        if result.is_ok()
+            && control.settings.asr_model == model
+            && control
+                .settings
+                .model_directory(&state.default_model_directory)
+                == path
+            && matches!(
+                control.status.message,
+                Some("asr_model_missing" | "model_missing")
+            )
+        {
+            update_status(&app, &mut control, "idle", None, None);
+        }
         result
     })
     .await
@@ -298,18 +333,17 @@ fn show_subtitle(app: &AppHandle, control: &mut Control, subtitle: pipeline::Sub
 #[tauri::command]
 fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static str> {
     let mut control = state.control.lock().unwrap();
-    if control.run.is_some() {
+    if control.run.is_some() || state.preparing_models.load(Relaxed) {
         return Err("pipeline_busy");
     }
     let models = control
         .settings
-        .model_dir
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.default_model_directory.clone());
+        .model_directory(&state.default_model_directory)
+        .to_path_buf();
     let worker = worker_path()?;
     let device = control.settings.device_id.clone();
     let acceleration = control.settings.acceleration;
+    let asr_model = control.settings.asr_model;
     let stop = Arc::new(AtomicBool::new(false));
     control.run = Some(Arc::clone(&stop));
     control.timing = None;
@@ -322,6 +356,7 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
         let result = pipeline::run(
             pipeline::Inputs {
                 model_dir: &models,
+                asr_model,
                 worker: &worker,
                 device: device.as_deref(),
                 acceleration,
@@ -486,7 +521,28 @@ mod tests {
     fn old_settings_load_with_automatic_acceleration() {
         let settings: super::Settings = serde_json::from_str(r#"{"fontSize":40}"#).unwrap();
         assert_eq!(settings.acceleration, super::Acceleration::Auto);
+        assert_eq!(settings.asr_model, super::AsrModel::Low);
         assert_eq!(settings.font_size, 40);
+    }
+
+    #[test]
+    fn saved_recognizer_presets_match_the_download_manifest() {
+        let manifest: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../sidecar/model-sources.json")).unwrap();
+        for (preset, file) in [
+            ("low", "ggml-base.bin"),
+            ("medium", "ggml-small.bin"),
+            ("high", "ggml-large-v3-turbo-q5_0.bin"),
+        ] {
+            let settings: super::Settings =
+                serde_json::from_value(serde_json::json!({"asrModel": preset})).unwrap();
+            assert_eq!(settings.asr_model.filename(), file);
+            assert!(
+                manifest
+                    .iter()
+                    .any(|entry| entry["asr"] == true && entry["file"] == file)
+            );
+        }
     }
 
     #[test]

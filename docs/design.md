@@ -16,7 +16,7 @@
 | --- | --- |
 | 回环采集 | Rust 通过 `wasapi` 调用 Windows API 读取默认或指定的播放端点。采集线程及时复制音频并释放系统缓冲区。默认端点变更时重新连接。手动选择的端点断开时，等待该设备恢复或用户改选，并在设置里显示状态。MVP 使用 WASAPI 流中断标志和收到音频时的单调时钟。 [WASAPI 采集接口](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) |
 | 音频处理 | 将端点 PCM 转为 16 kHz 单声道，保留单调时钟上的采集时间和是否发生流中断。用短缓冲保留开口前导。VAD 负责判断发声和停顿，连续对白达到时长上限时切段。音乐、音效和重叠说话仍可能混入。 |
-| ASR | Whisper Base 多语言模型常驻。每段收尾后转写完整语音并自动检测语种。开发和安装共用 CPU 与 Vulkan 后端。自动模式优先选用可初始化的 GPU，Vulkan 从系统目录按需加载，缺少运行时或兼容驱动时可用 CPU。 |
+| ASR | 低、中、高三档分别使用 Whisper Base、Small 和 Large-v3 Turbo Q5 多语言模型。启动时只加载所选档位，逐段检测语言并转写。CPU 与 Vulkan 使用同一套模型，自动模式优先选择可初始化的 GPU。 |
 | 语言与翻译 | 普通话原文经繁简归一后直接显示。英语用 Argos 直接译为简体中文，日语和韩语经英语中转。缺对应路线时跳过该段，并在设置提示。随安装包分发的 Python + Argos 进程启动后复用模型。 |
 | 字幕调度 | Rust 为任务附加采集会话号、分段编号、过期时间和各阶段计时。后台转写和翻译可以同时处理不同段。调度器检验时序、拒绝过期或重复的结果并管理清屏。 |
 | 桌面界面 | Tauri 2 承载浮层与设置。后端向界面发送字幕更新、状态和耗时。浮层透明、置顶、鼠标穿透并避免抢占焦点。设置页控制启停、设备、模型和样式，并显示最近一条字幕的各阶段耗时。应用只运行一个实例，再次启动会打开设置页，设置页提供退出入口。 |
@@ -38,7 +38,7 @@
 
 - 设置页支持中英文，默认跟随系统语言，可手动切换。浮层统一显示简体中文。设置页可修改字号、位置、透明度和目标显示器，设置过程使用预览文本。正常观影时只有字幕文本，空闲时隐藏。
 - 设置存入用户应用数据目录。模型默认下载到 `~/.config/AutoTranslate`，用户可以选择已准备好的其他模型目录。音频、原文和译文默认只在内存中保留。诊断默认仅记录设备或模型错误、队列状态和耗时等技术信息，不记录对白。
-- 模型包记录版本、支持的语向及校验摘要。通过应用认可的清单校验分发包，离线导入时也检查结构与解包路径。安装完整并校验成功后再切换到新版本。已有模型可继续用于断网启动。
+- 模型包记录版本、支持的语向及校验摘要。下载所选识别档位时复用当前目录的 VAD、Argos 和已安装权重。应用按清单校验下载与离线导入，并检查解包路径和结构。模型校验成功后再替换文件，已下载的档位可离线切换。
 - 首次安装和模型准备可以联网。应用安装包附带 Python、Argos 和运行所需的本地依赖，用户可另行下载或导入模型。应用、WebView2 和所选模型就绪后，采集、识别、翻译与浮层可在断网环境中工作。系统运行时的更新由 Windows 环境管理。 [Tauri Windows 安装选项](https://v2.tauri.app/distribute/windows-installer/#webview2-installation-options)
 
 ## 6. 技术依赖与方案选择
@@ -47,7 +47,7 @@
 | --- | --- | --- |
 | 桌面壳与前端 | Rust stable、Cargo、Tauri 2、WebView2、Node.js LTS、TypeScript strict、Vite、Tailwind CSS、pnpm | Rust 与 Tauri 为讨论确定的方向。两页共用一套静态前端，首版可用原生 TypeScript。具体版本在第一次可重复构建时锁定。 [Tauri 构建依赖](https://v2.tauri.app/start/prerequisites/) |
 | Windows 音频和重采样 | `wasapi`，WASAPI 回环与 COM | 共享模式由 Windows 音频引擎完成下混和重采样。MVP 每 500 毫秒检查默认输出端点。 [Windows Rust API](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/Audio/index.html) |
-| VAD 和 ASR | Silero VAD、`whisper-rs`、whisper.cpp、Whisper Base 多语模型，开发机需有 MSVC 和原生构建工具 | 优先核对所选绑定的 VAD 接口并做低延迟分段试验。用同一组样本比较基础版和量化权重后再定随包模型。 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) · [whisper-rs 项目](https://codeberg.org/tazz4843/whisper-rs) |
+| VAD 和 ASR | Silero VAD、`whisper-rs`、whisper.cpp、Whisper 三档多语权重，开发机需有 MSVC 和原生构建工具 | 模型按需安装。各档共用分段、语种检测和本地翻译，独立观察识别耗时和准确率。 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) · [whisper-rs 项目](https://codeberg.org/tazz4843/whisper-rs) |
 | 本地翻译 | Argos Translate 随安装包分发为常驻进程，包含 Python 运行时和锁定版本所需的 CTranslate2、分词及断句资源，经本地标准输入输出与 Rust 通信 | 首版选型已确认。验证 Windows 配套依赖、断网首译、日语和韩语转译质量、语言包许可和安装体积。 [Argos 翻译库](https://github.com/argosopentech/argos-translate) · [语言包索引](https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json) · [Tauri Sidecar](https://v2.tauri.app/develop/sidecar/) |
 | 繁简转换 | OpenCC 兼容的离线转换组件 | 验证繁体输出和专名后定绑定。 [OpenCC](https://github.com/BYVoid/OpenCC) |
 

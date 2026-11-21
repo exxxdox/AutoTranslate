@@ -1,6 +1,7 @@
 export type Settings = {
   deviceId: string | null
   modelDir: string | null
+  asrModel: 'low' | 'medium' | 'high'
   fontSize: number
   opacity: number
   position: number
@@ -33,6 +34,7 @@ export type Timing = {
 export const defaults: Settings = {
   deviceId: null,
   modelDir: null,
+  asrModel: 'low',
   fontSize: 34,
   opacity: 0.75,
   position: 85,

@@ -1,4 +1,4 @@
-use crate::asr::{self, Acceleration, Backend};
+use crate::asr::{self, Acceleration, AsrModel, Backend};
 use crate::core::{AudioJob, Gate, Queue, Segmenter};
 use crate::timing::SegmentClock;
 use crate::translation::{TranslationError, Translator};
@@ -13,7 +13,6 @@ use whisper_rs::{WhisperState, WhisperVadContext, WhisperVadContextParams};
 
 const TICK: Duration = Duration::from_millis(25);
 const FRAME: usize = 1600;
-const ASR_MODEL: &str = "ggml-base.bin";
 const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
 
 #[derive(Clone, Serialize)]
@@ -85,6 +84,7 @@ struct Packet {
 
 pub struct Inputs<'a> {
     pub model_dir: &'a Path,
+    pub asr_model: AsrModel,
     pub worker: &'a Path,
     pub device: Option<&'a str>,
     pub acceleration: Acceleration,
@@ -97,16 +97,20 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
     whisper_rs::install_logging_hooks();
     let Inputs {
         model_dir,
+        asr_model,
         worker,
         device,
         acceleration,
         stop,
         session,
     } = inputs;
-    let asr_path = model_dir.join(ASR_MODEL);
+    let asr_path = model_dir.join(asr_model.filename());
+    if !asr_path.is_file() {
+        return Err("asr_model_missing");
+    }
     let vad_path = model_dir.join(VAD_MODEL);
     let vad_bytes = vad_path.to_str().ok_or("model_missing")?;
-    if !asr_path.is_file() || !vad_path.is_file() {
+    if !vad_path.is_file() {
         return Err("model_missing");
     }
     let threads = asr_threads();
@@ -513,6 +517,12 @@ mod tests {
         let model_dir = std::env::var_os("AUTOTRANSLATE_SMOKE_MODELS").expect("model directory");
         let worker = std::env::var_os("AUTOTRANSLATE_SMOKE_WORKER").expect("worker executable");
         let fixture = std::env::var_os("AUTOTRANSLATE_SMOKE_WAV").expect("JFK WAV fixture");
+        let asr_model = std::env::var("AUTOTRANSLATE_SMOKE_MODEL")
+            .ok()
+            .map(|preset| {
+                serde_json::from_value(serde_json::Value::String(preset)).expect("model preset")
+            })
+            .unwrap_or_default();
         let (acceleration, expected_backend, expected_warning) =
             match std::env::var("AUTOTRANSLATE_SMOKE_ACCELERATION").as_deref() {
                 Ok("gpu") => (Acceleration::Auto, Backend::Gpu, None),
@@ -528,6 +538,7 @@ mod tests {
                 run(
                     Inputs {
                         model_dir: Path::new(&model_dir),
+                        asr_model,
                         worker: Path::new(&worker),
                         device: None,
                         acceleration,

@@ -6,6 +6,25 @@ use whisper_rs::{
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
+pub enum AsrModel {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl AsrModel {
+    pub fn filename(self) -> &'static str {
+        match self {
+            Self::Low => "ggml-base.bin",
+            Self::Medium => "ggml-small.bin",
+            Self::High => "ggml-large-v3-turbo-q5_0.bin",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Acceleration {
     #[default]
     Auto,
