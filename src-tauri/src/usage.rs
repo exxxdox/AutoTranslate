@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use windows::Win32::Foundation::{CloseHandle, FILETIME};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -13,7 +13,10 @@ use windows::Win32::System::Performance::{
     PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_VM_READ,
+};
 use windows::core::PCWSTR;
 
 #[derive(Clone, Serialize)]
@@ -51,38 +54,63 @@ fn ticks(value: FILETIME) -> u64 {
     (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime)
 }
 
-fn cpu_ticks() -> Option<u64> {
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: GetCurrentProcess is a pseudo handle and every out-pointer is a valid FILETIME.
+fn with_process<T>(
+    pid: u32,
+    access: PROCESS_ACCESS_RIGHTS,
+    read: impl FnOnce(HANDLE) -> Option<T>,
+) -> Option<T> {
+    // SAFETY: OpenProcess returns an owned handle that is closed after the read.
     unsafe {
-        GetProcessTimes(
-            GetCurrentProcess(),
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
+        let handle = OpenProcess(access, false, pid).ok()?;
+        let result = read(handle);
+        let _ = CloseHandle(handle);
+        result
     }
-    .ok()?;
-    Some(ticks(kernel) + ticks(user))
 }
 
-fn memory_mb() -> u64 {
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: the counter buffer size matches the struct and the handle is the caller's process.
-    let measured =
-        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) }.is_ok();
-    if measured {
-        counters.WorkingSetSize as u64 / (1024 * 1024)
-    } else {
-        0
+fn cpu_ticks(tree: &HashSet<u32>) -> Option<u64> {
+    let mut total = 0;
+    let mut measured = false;
+    for &pid in tree {
+        let ticks = with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |handle| {
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            // SAFETY: every out-pointer is a valid FILETIME owned by this frame.
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+                .is_ok()
+                .then(|| ticks(kernel) + ticks(user))
+        });
+        if let Some(ticks) = ticks {
+            total += ticks;
+            measured = true;
+        }
     }
+    measured.then_some(total)
+}
+
+fn memory_mb(tree: &HashSet<u32>) -> u64 {
+    let bytes: u64 = tree
+        .iter()
+        .filter_map(|&pid| {
+            with_process(
+                pid,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                |handle| {
+                    let mut counters = PROCESS_MEMORY_COUNTERS {
+                        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                        ..Default::default()
+                    };
+                    // SAFETY: the counter size matches the struct and the handle stays open.
+                    unsafe { GetProcessMemoryInfo(handle, &mut counters, counters.cb) }
+                        .is_ok()
+                        .then_some(counters.WorkingSetSize as u64)
+                },
+            )
+        })
+        .sum();
+    bytes / (1024 * 1024)
 }
 
 fn pid_from_instance(name: &str) -> Option<u32> {
@@ -154,9 +182,8 @@ impl Sampler {
         }
     }
 
-    fn vram_mb(&self) -> Option<u64> {
+    fn vram_mb(&self, tree: &HashSet<u32>) -> Option<u64> {
         let (query, counter) = (self.query?, self.counter?);
-        let tree = process_tree(std::process::id());
         // SAFETY: handles were created by PDH; the returned array is read only inside its buffer.
         unsafe {
             if PdhCollectQueryData(query) != 0 {
@@ -204,9 +231,9 @@ impl Sampler {
     }
 
     fn sample(&mut self) -> Usage {
-        let memory_mb = memory_mb();
+        let tree = process_tree(std::process::id());
         let now = Instant::now();
-        let cpu_percent = match cpu_ticks() {
+        let cpu_percent = match cpu_ticks(&tree) {
             Some(current) => self
                 .previous_cpu
                 .replace((current, now))
@@ -214,8 +241,8 @@ impl Sampler {
             None => None,
         };
         Usage {
-            memory_mb,
-            vram_mb: self.vram_mb(),
+            memory_mb: memory_mb(&tree),
+            vram_mb: self.vram_mb(&tree),
             cpu_percent,
         }
     }
@@ -242,6 +269,12 @@ mod tests {
         // One second of CPU time over one second on four cores is a quarter of the machine.
         assert_eq!(cpu_percent((0, start), 10_000_000, now, 4.0), 25.0);
         assert_eq!(cpu_percent((5, start), 5, now, 4.0), 0.0);
+    }
+
+    #[test]
+    fn process_tree_starts_with_the_current_process() {
+        let tree = process_tree(std::process::id());
+        assert!(tree.contains(&std::process::id()));
     }
 
     #[test]
