@@ -10,11 +10,15 @@ pwsh -NoProfile -File scripts/build-sidecar.ps1
 pnpm tauri build --config src-tauri/tauri.bundle.json
 ```
 
-NSIS 安装程序在 `src-tauri/target/release/bundle/nsis`。构建需使用上述 Tauri 配置将已生成的 Argos 可执行文件加入安装包。开发时可用 `pnpm tauri dev`，会复用同一个本地翻译进程构建产物。
+NSIS 安装程序在 `src-tauri/target/release/bundle/nsis`。构建需使用上述 Tauri 配置将已生成的 Argos 可执行文件加入安装包。
+
+## 本地调试
+
+完成依赖安装并构建 Argos 工作进程后，在同一 x64 开发者终端运行 `pnpm tauri dev`。Tauri 会启动 Vite 和桌面程序，支持前端热更新和 Rust 重编译。若只看设置页布局，可运行 `pnpm dev`。
 
 ## 准备模型
 
-安装后打开设置，选择「下载模型」。下载完成后设置页会选中模型目录。已经准备好的模型可以通过「选择文件夹」直接使用。模型根目录应包含 `ggml-base.bin`、`ggml-silero-v6.2.0.bin` 和 `argos` 子目录。
+安装后打开设置，选择「下载模型」。默认目录为 `~/.config/AutoTranslate`，在 Windows 上即 `%USERPROFILE%\.config\AutoTranslate`。下载完成后设置页会选中该目录。已经准备好的模型可以通过「选择文件夹」直接使用。现有设置中已选的模型目录仍可用。模型根目录应包含 `ggml-base.bin`、`ggml-silero-v6.2.0.bin` 和 `argos` 子目录。
 
 网络环境无法访问某个官方模型源时，可将 [模型清单](../sidecar/model-sources.json) 列出的文件放入同一个目录，按 [翻译进程说明](../sidecar/README.md) 校验、导入，再在设置中选择准备好的模型根目录。安装、模型和 WebView2 就绪后，可断网启动、播放并翻译。
 

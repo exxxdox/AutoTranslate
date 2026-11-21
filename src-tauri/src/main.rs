@@ -7,7 +7,7 @@ mod translation;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -56,6 +56,7 @@ struct Control {
 
 struct Application {
     directory: PathBuf,
+    default_model_directory: PathBuf,
     control: Mutex<Control>,
     session: AtomicU64,
     preparing_models: AtomicBool,
@@ -212,10 +213,10 @@ async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
             return Err("model_setup_failed");
         }
         let result = (|| {
-            let path = state.directory.join("models");
+            let path = &state.default_model_directory;
             let status = translation::worker_command(&worker_path()?)
                 .arg("--prepare-models")
-                .arg(&path)
+                .arg(path)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -282,7 +283,7 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
         .model_dir
         .as_ref()
         .map(PathBuf::from)
-        .unwrap_or_else(|| state.directory.join("models"));
+        .unwrap_or_else(|| state.default_model_directory.clone());
     let worker = worker_path()?;
     let device = control.settings.device_id.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -368,6 +369,11 @@ async fn quit(app: AppHandle) {
     app.exit(0);
 }
 
+fn default_model_directory(home: &Path) -> PathBuf {
+    // Use the same home-relative layout for model download and inference.
+    home.join(".config").join("AutoTranslate")
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -407,6 +413,7 @@ fn main() {
             }
             app.manage(Application {
                 directory,
+                default_model_directory: default_model_directory(&app.path().home_dir()?),
                 control: Mutex::new(Control {
                     settings,
                     status: Status {
@@ -431,4 +438,16 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("failed to run AutoTranslate");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn default_model_directory_is_under_the_users_home() {
+        let home = std::path::Path::new(r"C:\Users\Sample");
+        assert_eq!(
+            super::default_model_directory(home),
+            home.join(r".config\AutoTranslate")
+        );
+    }
 }
