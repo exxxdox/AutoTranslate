@@ -37,7 +37,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
                 <dt class="muted" data-copy="supportedLanguages"></dt>
                 <dd id="supported-languages"></dd>
               </div>
-              <div class="flex flex-wrap gap-x-3 gap-y-1">
+              <div class="flex basis-full gap-x-3">
                 <div class="flex gap-x-1.5 whitespace-nowrap">
                   <dt class="muted" data-copy="memory"></dt>
                   <dd id="usage-memory" class="font-medium tabular-nums"></dd>
