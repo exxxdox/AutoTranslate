@@ -14,6 +14,7 @@ use whisper_rs::{WhisperState, WhisperVadContext, WhisperVadContextParams};
 const TICK: Duration = Duration::from_millis(25);
 const FRAME: usize = 1600;
 const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
+pub const SUPPORTED_LANGUAGES: [&str; 4] = ["zh", "en", "ja", "ko"];
 
 #[derive(Clone, Serialize)]
 pub struct Subtitle {
@@ -37,6 +38,7 @@ impl Subtitle {
 pub enum Event {
     Subtitle(Subtitle, Option<SegmentClock>),
     Running(Backend, Option<&'static str>),
+    DetectedLanguage(Option<&'static str>),
 }
 
 struct Job<T> {
@@ -70,6 +72,10 @@ struct Text {
 
 enum Output {
     Text(Job<String>),
+    DetectedLanguage {
+        session: u64,
+        language: &'static str,
+    },
     Warning(&'static str),
     CpuFallback,
     Restart,
@@ -201,6 +207,15 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
             let mut reset = generation != capture_generation.load(Relaxed);
             while let Ok(output) = output_rx.try_recv() {
                 match output {
+                    Output::DetectedLanguage {
+                        session: detected_session,
+                        language,
+                    } if !reset
+                        && generation == capture_generation.load(Relaxed)
+                        && detected_session == session.load(Relaxed) =>
+                    {
+                        emit(Event::DetectedLanguage(Some(language)));
+                    }
                     Output::Warning(code) => emit(Event::Running(
                         backend,
                         (!code.is_empty()).then_some(code).or(acceleration_warning),
@@ -235,7 +250,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             ));
                         }
                     }
-                    Output::Text(_) => {}
+                    Output::Text(_) | Output::DetectedLanguage { .. } => {}
                 }
             }
             if result.is_err() {
@@ -264,6 +279,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 visible_segment = 0;
                 *asr_jobs.lock().unwrap() = Queue::new(4);
                 *translation_jobs.lock().unwrap() = Queue::new(4);
+                emit(Event::DetectedLanguage(None));
                 emit(Event::Subtitle(Subtitle::clear(active_session, 0), None));
             }
             let Some(packet) = packet.filter(|packet| packet.generation == generation) else {
@@ -361,8 +377,19 @@ fn recognize(
             let _ = output.send(Output::Warning("asr_failed"));
             continue;
         }
-        let language = whisper_rs::get_lang_str(state.full_lang_id_from_state()).unwrap_or("");
-        if !matches!(language, "zh" | "en" | "ja" | "ko") {
+        if !job.live(session) {
+            continue;
+        }
+        let Some(language) = whisper_rs::get_lang_str(state.full_lang_id_from_state()) else {
+            let _ = output.send(Output::Warning("asr_failed"));
+            continue;
+        };
+        // Report the ASR result even when this language has no subtitle route.
+        let _ = output.send(Output::DetectedLanguage {
+            session: job.session,
+            language,
+        });
+        if !SUPPORTED_LANGUAGES.contains(&language) {
             let _ = output.send(Output::Warning("unsupported_language"));
             continue;
         }
@@ -565,10 +592,12 @@ mod tests {
                 let played = scope.spawn(|| play_fixture(Path::new(&fixture)));
                 let deadline = Instant::now() + Duration::from_secs(25);
                 let mut chinese = false;
+                let mut detected_english = false;
                 while let Ok(event) =
                     receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 {
                     match event {
+                        Event::DetectedLanguage(Some("en")) => detected_english = true,
                         Event::Subtitle(subtitle, clock) if subtitle.stage == "final" => {
                             let timing = clock
                                 .ok_or("Final subtitle is missing stage timings")?
@@ -607,9 +636,9 @@ mod tests {
                     }
                 }
                 played.join().unwrap()?;
-                chinese
+                (chinese && detected_english)
                     .then_some(())
-                    .ok_or_else(|| "No matching final Chinese subtitle from the known audio".into())
+                    .ok_or_else(|| "Expected detected English and a final Chinese subtitle from the known audio".into())
             })();
             stop.store(true, Relaxed);
             pipeline.join().unwrap().expect("real pipeline");

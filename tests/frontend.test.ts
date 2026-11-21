@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { getLocale, nextSubtitle, rollSubtitles, type Subtitle, type SubtitleRoll } from '../src/presentation.ts'
+import { formatSpeechLanguages, getLocale, nextSubtitle, rollSubtitles, type Subtitle, type SubtitleRoll } from '../src/presentation.ts'
 import { defaults } from '../src/desktop.ts'
 
 const final = { session: 2, segment: 5, stage: 'final', text: '我不会去。' } satisfies Subtitle
@@ -58,4 +58,16 @@ test('recognition defaults to automatic acceleration', () => {
 
 test('recognition defaults to the lightweight Whisper Base preset', () => {
   assert.equal(defaults.asrModel, 'low')
+})
+
+test('speech language names follow the interface locale and distinguish unsupported detections', () => {
+  const supported = ['zh', 'en', 'ja', 'ko']
+  assert.deepEqual(formatSpeechLanguages('zh-CN', 'ja', supported), {
+    detected: '日语', supported: '中文、英语、日语和韩语',
+  })
+  assert.deepEqual(formatSpeechLanguages('en', 'fr', supported), {
+    detected: 'French', supported: 'Chinese, English, Japanese, and Korean',
+  })
+  assert.equal(formatSpeechLanguages('en', null, supported).detected, null)
+  assert.equal(formatSpeechLanguages('en', 'invalid_code', supported).detected, 'invalid_code')
 })

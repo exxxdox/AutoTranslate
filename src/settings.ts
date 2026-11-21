@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { copy, type CopyKey } from './copy'
 import { defaults, setSubtitleStyle, type Option, type Settings, type Status, type Timing } from './desktop'
-import { getLocale } from './presentation'
+import { formatSpeechLanguages, getLocale } from './presentation'
 
 const timingFields = ['speechMs', 'segmentationMs', 'asrQueueMs', 'asrMs',
   'translationQueueMs', 'translationMs', 'dispatchMs', 'endToDispatchMs'] as const satisfies readonly (keyof Timing)[]
@@ -10,8 +10,8 @@ const timingFields = ['speechMs', 'segmentationMs', 'asrQueueMs', 'asrMs',
 export async function renderSettings(root: HTMLElement, desktop: boolean) {
   document.body.dataset.view = 'settings'
   root.innerHTML = `
-    <div class="settings-shell mx-auto max-w-[760px] px-5 pb-5 sm:px-7">
-      <header class="settings-header flex flex-wrap items-center justify-between gap-3 py-4">
+    <div class="mx-auto max-w-[820px] px-4 pb-2 sm:px-5">
+      <header class="settings-header flex flex-wrap items-center justify-between gap-2 py-2">
         <h1 class="text-xl font-semibold tracking-tight">AutoTranslate</h1>
         <div class="flex items-center gap-3">
           <label for="locale" class="text-sm" data-copy="language"></label>
@@ -20,101 +20,115 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
             <option value="zh-CN" lang="zh-CN">简体中文</option>
             <option value="en" lang="en">English</option>
           </select>
+          <button id="quit" class="button" type="button" data-copy="exit"></button>
         </div>
       </header>
-      <main class="grid gap-3 py-4">
+      <main class="grid gap-2 pt-2 pb-1">
         <section class="section flex flex-wrap items-center justify-between gap-3" aria-labelledby="live-title">
           <div class="min-w-0 flex-1">
-            <h2 id="live-title" data-copy="live" class="mb-1"></h2>
+            <h2 id="live-title" data-copy="live" class="mb-0.5"></h2>
             <p id="status" class="status text-sm" role="status"></p>
-            <p id="backend" class="muted mt-1 text-xs" hidden></p>
+            <p id="backend" class="muted mt-0.5 text-xs" hidden></p>
+            <dl class="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs">
+              <div class="flex flex-wrap gap-x-1.5">
+                <dt class="muted" data-copy="detectedLanguage"></dt>
+                <dd id="detected-language" class="font-medium"></dd>
+              </div>
+              <div class="flex flex-wrap gap-x-1.5">
+                <dt class="muted" data-copy="supportedLanguages"></dt>
+                <dd id="supported-languages"></dd>
+              </div>
+            </dl>
           </div>
           <button id="toggle" class="button primary" type="button"></button>
         </section>
-        <section class="section" aria-labelledby="timing-title">
-          <h2 id="timing-title" data-copy="timing"></h2>
-          <p id="timing-empty" class="muted mt-1 text-xs" data-copy="timingEmpty"></p>
-          <dl id="timing" class="mt-2 grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-4" hidden>
-            ${timingFields.map(key => `<div>
-              <dt class="muted" data-copy="${key}"></dt>
-              <dd class="mt-0.5 font-medium tabular-nums" data-timing="${key}"></dd>
-            </div>`).join('')}
-          </dl>
-        </section>
-        <section class="section" aria-labelledby="device-title">
-          <h2 id="device-title" data-copy="audio" class="mb-2.5"></h2>
-          <div class="flex flex-wrap items-center gap-2">
-            <select id="device" aria-labelledby="device-title" class="control min-w-0 flex-1"></select>
-            <button id="refresh" class="button" type="button" data-copy="refresh"></button>
-          </div>
-        </section>
-        <section class="section" aria-labelledby="model-title">
-          <h2 id="model-title" data-copy="models" class="mb-2.5"></h2>
-          <div class="mb-3 grid gap-1.5">
-            <label for="asr-model" class="text-sm" data-copy="asrModel"></label>
-            <select id="asr-model" class="control w-full" aria-describedby="asr-model-help">
-              <option value="low" data-copy="asrModelLow"></option>
-              <option value="medium" data-copy="asrModelMedium"></option>
-              <option value="high" data-copy="asrModelHigh"></option>
-            </select>
-            <p id="asr-model-help" class="muted text-xs" data-copy="asrModelHelp"></p>
-          </div>
-          <input id="model-path" class="control w-full" type="text" readonly
-            aria-labelledby="model-title" aria-describedby="model-help" />
-          <div class="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
-            <p id="model-help" class="muted min-w-[10rem] flex-1 text-xs" data-copy="modelHelp"></p>
-            <div class="flex flex-wrap gap-2">
-              <button id="browse" class="button" type="button" data-copy="browse"></button>
-              <button id="download" class="button" type="button"></button>
-            </div>
-          </div>
-          <div class="mt-3 grid gap-1.5">
-            <label for="acceleration" class="text-sm" data-copy="acceleration"></label>
-            <select id="acceleration" class="control w-full" aria-describedby="acceleration-help">
-              <option value="auto" data-copy="accelerationAuto"></option>
-              <option value="cpu">CPU</option>
-              <option value="gpu">GPU (Vulkan)</option>
-            </select>
-            <p id="acceleration-help" class="muted text-xs" data-copy="accelerationHelp"></p>
-          </div>
-        </section>
-        <section class="section" aria-labelledby="appearance-title">
-          <h2 id="appearance-title" data-copy="appearance" class="mb-3"></h2>
-          <div class="grid gap-x-6 gap-y-2.5 sm:grid-cols-2">
-            <div class="appearance-option">
-              <label for="font-size" data-copy="size"></label>
-              <div class="range-row">
-                <input id="font-size" type="range" min="16" max="64" step="1" />
-                <output id="font-size-value" for="font-size"></output>
+        <div class="settings-columns">
+          <div class="settings-column">
+            <section class="section" aria-labelledby="device-title">
+              <h2 id="device-title" data-copy="audio" class="mb-1.5"></h2>
+              <div class="flex flex-wrap items-center gap-2">
+                <select id="device" aria-labelledby="device-title" class="control min-w-0 flex-1"></select>
+                <button id="refresh" class="button" type="button" data-copy="refresh"></button>
               </div>
-            </div>
-            <div class="appearance-option">
-              <label for="opacity" data-copy="opacity"></label>
-              <div class="range-row">
-                <input id="opacity" type="range" min="0" max="100" step="1" />
-                <output id="opacity-value" for="opacity"></output>
+            </section>
+            <section class="section" aria-labelledby="model-title">
+              <h2 id="model-title" data-copy="models" class="mb-1.5"></h2>
+              <div class="mb-2 grid gap-1">
+                <label for="asr-model" class="text-sm" data-copy="asrModel"></label>
+                <select id="asr-model" class="control w-full" aria-describedby="asr-model-help">
+                  <option value="low" data-copy="asrModelLow"></option>
+                  <option value="medium" data-copy="asrModelMedium"></option>
+                  <option value="high" data-copy="asrModelHigh"></option>
+                </select>
+                <p id="asr-model-help" class="muted text-xs" data-copy="asrModelHelp"></p>
               </div>
-            </div>
-            <div class="appearance-option">
-              <label for="position" data-copy="position"></label>
-              <div class="range-row">
-                <input id="position" type="range" min="0" max="100" step="1" />
-                <output id="position-value" for="position"></output>
+              <input id="model-path" class="control w-full" type="text" readonly
+                aria-labelledby="model-title" aria-describedby="model-help" />
+              <div class="mt-1.5 grid gap-1.5">
+                <p id="model-help" class="muted text-xs" data-copy="modelHelp"></p>
+                <div class="flex flex-wrap gap-2">
+                  <button id="browse" class="button" type="button" data-copy="browse"></button>
+                  <button id="download" class="button" type="button"></button>
+                </div>
               </div>
-            </div>
-            <div class="appearance-option">
-              <label for="monitor" data-copy="monitor"></label>
-              <select id="monitor" class="control w-full"></select>
-            </div>
+              <div class="mt-2 grid gap-1">
+                <label for="acceleration" class="text-sm" data-copy="acceleration"></label>
+                <select id="acceleration" class="control w-full" aria-describedby="acceleration-help">
+                  <option value="auto" data-copy="accelerationAuto"></option>
+                  <option value="cpu">CPU</option>
+                  <option value="gpu">GPU (Vulkan)</option>
+                </select>
+                <p id="acceleration-help" class="muted text-xs" data-copy="accelerationHelp"></p>
+              </div>
+            </section>
           </div>
-          <div id="preview" class="preview mt-3" lang="zh-CN">
-            <p class="subtitle-surface">字幕会显示在这里。</p>
+          <div class="settings-column">
+            <section class="section" aria-labelledby="appearance-title">
+              <h2 id="appearance-title" data-copy="appearance" class="mb-1.5"></h2>
+              <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
+                <div class="appearance-option">
+                  <label for="font-size" data-copy="size"></label>
+                  <div class="range-row">
+                    <input id="font-size" type="range" min="16" max="64" step="1" />
+                    <output id="font-size-value" for="font-size"></output>
+                  </div>
+                </div>
+                <div class="appearance-option">
+                  <label for="opacity" data-copy="opacity"></label>
+                  <div class="range-row">
+                    <input id="opacity" type="range" min="0" max="100" step="1" />
+                    <output id="opacity-value" for="opacity"></output>
+                  </div>
+                </div>
+                <div class="appearance-option">
+                  <label for="position" data-copy="position"></label>
+                  <div class="range-row">
+                    <input id="position" type="range" min="0" max="100" step="1" />
+                    <output id="position-value" for="position"></output>
+                  </div>
+                </div>
+                <div class="appearance-option">
+                  <label for="monitor" data-copy="monitor"></label>
+                  <select id="monitor" class="control w-full"></select>
+                </div>
+              </div>
+              <div id="preview" class="preview mt-2" lang="zh-CN">
+                <p class="subtitle-surface">字幕</p>
+              </div>
+            </section>
+            <section class="section" aria-labelledby="timing-title">
+              <h2 id="timing-title" data-copy="timing"></h2>
+              <p id="timing-empty" class="muted mt-1 text-xs" data-copy="timingEmpty"></p>
+              <dl id="timing" class="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1 text-xs" hidden>
+                ${timingFields.map(key => `<div>
+                  <dt class="muted" data-copy="${key}"></dt>
+                  <dd class="font-medium tabular-nums" data-timing="${key}"></dd>
+                </div>`).join('')}
+              </dl>
+            </section>
           </div>
-        </section>
+        </div>
       </main>
-      <footer class="flex justify-end">
-        <button id="quit" class="button" type="button" data-copy="exit"></button>
-      </footer>
     </div>`
 
   const byId = <T extends HTMLElement>(id: string) => root.querySelector<T>(`#${id}`)!
@@ -134,6 +148,8 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const preview = byId('preview')
   const statusLine = byId('status')
   const backendLine = byId('backend')
+  const detectedLanguage = byId('detected-language')
+  const supportedLanguages = byId('supported-languages')
   const timingGrid = byId('timing')
   const timingEmpty = byId('timing-empty')
   const timingValues = timingFields.map(key => root.querySelector<HTMLElement>(`[data-timing="${key}"]`)!)
@@ -142,7 +158,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const fixedInputs = [language, device, fontSize, opacity, position, monitor]
 
   let settings = { ...defaults }
-  let status: Status = { state: 'idle', message: null, backend: null }
+  let status: Status = { state: 'idle', message: null, backend: null, detectedLanguage: null, supportedLanguages: [] }
   let timing: Timing | null = null
   let devices: Option[] = []
   let monitors: Option[] = []
@@ -172,6 +188,9 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     statusLine.dataset.state = errorCode && !usingCpuFallback ? 'error' : status.state
     backendLine.hidden = !status.backend
     backendLine.textContent = status.backend ? message(status.backend === 'gpu' ? 'backendGpu' : 'backendCpu') : ''
+    const speechLanguages = formatSpeechLanguages(locale, status.detectedLanguage, status.supportedLanguages ?? [])
+    detectedLanguage.textContent = speechLanguages.detected ?? message('noLanguageDetected')
+    supportedLanguages.textContent = speechLanguages.supported || '—'
     toggle.textContent = message(active ? 'stop' : 'start')
     download.textContent = message(pending === 'download' ? 'downloading' : 'download')
     download.setAttribute('aria-busy', String(pending === 'download'))

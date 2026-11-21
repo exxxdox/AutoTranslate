@@ -55,10 +55,25 @@ impl Settings {
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Status {
     state: &'static str,
     message: Option<&'static str>,
     backend: Option<Backend>,
+    detected_language: Option<&'static str>,
+    supported_languages: [&'static str; 4],
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            state: "idle",
+            message: None,
+            backend: None,
+            detected_language: None,
+            supported_languages: pipeline::SUPPORTED_LANGUAGES,
+        }
+    }
 }
 
 struct Control {
@@ -305,11 +320,13 @@ fn update_status(
     {
         return;
     }
-    control.status = Status {
-        state,
-        message,
-        backend,
-    };
+    control.status.state = state;
+    control.status.message = message;
+    control.status.backend = backend;
+    // A stopped or newly starting session must wait for its own speech.
+    if state != "running" {
+        control.status.detected_language = None;
+    }
     let _ = app.emit("status", &control.status);
 }
 
@@ -384,6 +401,12 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
                     }
                     pipeline::Event::Running(backend, warning) => {
                         update_status(&app, &mut control, "running", warning, Some(backend))
+                    }
+                    pipeline::Event::DetectedLanguage(language) => {
+                        if control.status.detected_language != language {
+                            control.status.detected_language = language;
+                            let _ = app.emit("status", &control.status);
+                        }
                     }
                 }
             },
@@ -489,11 +512,7 @@ fn main() {
                 default_model_directory: default_model_directory(&app.path().home_dir()?),
                 control: Mutex::new(Control {
                     settings,
-                    status: Status {
-                        state: "idle",
-                        message: None,
-                        backend: None,
-                    },
+                    status: Status::default(),
                     run: None,
                     subtitle: pipeline::Subtitle::clear(0, 0),
                     timing: None,
@@ -517,6 +536,22 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_distinguishes_detection_from_languages_supported_for_subtitles() {
+        let mut status = super::Status::default();
+        let idle = serde_json::to_value(&status).unwrap();
+        assert_eq!(idle["detectedLanguage"], serde_json::Value::Null);
+        assert_eq!(
+            idle["supportedLanguages"],
+            serde_json::json!(["zh", "en", "ja", "ko"])
+        );
+
+        status.detected_language = Some("es");
+        let detected = serde_json::to_value(&status).unwrap();
+        assert_eq!(detected["detectedLanguage"], "es");
+        assert_eq!(detected["supportedLanguages"], idle["supportedLanguages"]);
+    }
+
     #[test]
     fn old_settings_load_with_automatic_acceleration() {
         let settings: super::Settings = serde_json::from_str(r#"{"fontSize":40}"#).unwrap();

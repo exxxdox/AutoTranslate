@@ -32,3 +32,19 @@ export function getLocale(choice: string | null, browserLanguage: string): 'zh-C
   if (choice === 'zh') return 'zh-CN'
   return /^zh(?:-|$)/i.test(browserLanguage) ? 'zh-CN' : 'en'
 }
+
+export function formatSpeechLanguages(locale: 'zh-CN' | 'en', detected: string | null, supported: readonly string[]) {
+  const names = new Intl.DisplayNames(locale, { type: 'language' })
+  function name(code: string): string {
+    try {
+      return names.of(code) ?? code
+    } catch {
+      // Whisper codes outside the formatter's repertoire remain visible.
+      return code
+    }
+  }
+  return {
+    detected: detected ? name(detected) : null,
+    supported: new Intl.ListFormat(locale).format(supported.map(name)),
+  }
+}

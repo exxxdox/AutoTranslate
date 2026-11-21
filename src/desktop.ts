@@ -16,6 +16,8 @@ export type Status = {
   state: 'idle' | 'starting' | 'running' | 'error'
   message: string | null
   backend: 'cpu' | 'gpu' | null
+  detectedLanguage: string | null
+  supportedLanguages: string[]
 }
 
 export type Timing = {
