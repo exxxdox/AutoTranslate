@@ -1,5 +1,5 @@
 use crate::asr::{Acceleration, Asr, AsrModel, Backend, Recognition};
-use crate::core::{AudioJob, Gate, Queue, Segmenter};
+use crate::core::{AudioJob, Gate, Queue, Segmenter, SpeechGate};
 use crate::timing::SegmentClock;
 use crate::translation::{TranslationError, Translator};
 use serde::Serialize;
@@ -188,6 +188,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
 
         let mut gate = Gate::new(active_session);
         let mut segmenter = Segmenter::default();
+        let mut speech_gate = SpeechGate::default();
         let mut generation = 0;
         let mut visible_segment = 0;
         let mut combined = Vec::new();
@@ -270,6 +271,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 active_session = session.fetch_add(1, Relaxed) + 1;
                 gate = Gate::new(active_session);
                 segmenter = Segmenter::default();
+                speech_gate.reset();
                 combined.clear();
                 recent_audio.clear();
                 visible_segment = 0;
@@ -293,12 +295,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     result = Err("asr_failed");
                     break;
                 }
-                let speech = vad
-                    .probabilities()
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .any(|value| *value >= 0.5);
+                let speech = speech_gate.update(frame, vad.probabilities());
                 let final_audio = segmenter.push(frame, speech, packet.timestamp);
                 let is_final = final_audio.is_some();
                 if let Some(AudioJob {
@@ -308,13 +305,15 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     samples,
                 }) = final_audio.or_else(|| segmenter.preview())
                 {
+                    // Longer windows need proportionally more ASR and translation time.
+                    let budget = Duration::from_secs(6 + (samples.len() / 16_000) as u64);
                     enqueue(
                         &asr_jobs,
                         Job {
                             session: active_session,
                             segment,
                             revision: 0,
-                            deadline: packet.timestamp + Duration::from_secs(6),
+                            deadline: packet.timestamp + budget,
                             clock: is_final.then(|| {
                                 SegmentClock::new(
                                     active_session,
