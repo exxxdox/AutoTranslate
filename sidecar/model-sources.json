@@ -1,0 +1,30 @@
+[
+  {
+    "file": "ggml-base.bin",
+    "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+    "sha256": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"
+  },
+  {
+    "file": "ggml-silero-v6.2.0.bin",
+    "url": "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
+    "sha256": "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987"
+  },
+  {
+    "file": "translate-en_zh-1_9.argosmodel",
+    "url": "https://argos-net.com/v1/translate-en_zh-1_9.argosmodel",
+    "sha256": "433e7c4f034d87fbe2353161e05f18646d7999452f801a4e1f0378522b9850ab",
+    "route": ["en", "zh"]
+  },
+  {
+    "file": "translate-ja_en-1_1.argosmodel",
+    "url": "https://argos-net.com/v1/translate-ja_en-1_1.argosmodel",
+    "sha256": "623e3477959a815eb0a5ef53e09079ae8f1f9d3bbcd230473baf28c03fb83335",
+    "route": ["ja", "en"]
+  },
+  {
+    "file": "translate-ko_en-1_1.argosmodel",
+    "url": "https://argos-net.com/v1/translate-ko_en-1_1.argosmodel",
+    "sha256": "6da8f3db6ca40f42b1875570a1c06856f6e17c7ef62845d85de217ba548c1471",
+    "route": ["ko", "en"]
+  }
+]

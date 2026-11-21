@@ -1,0 +1,281 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { copy, type CopyKey } from './copy'
+import { defaults, setSubtitleStyle, type Option, type Settings, type Status } from './desktop'
+import { getLocale } from './presentation'
+
+export async function renderSettings(root: HTMLElement, desktop: boolean) {
+  document.body.dataset.view = 'settings'
+  root.innerHTML = `
+    <div class="settings-shell mx-auto max-w-[760px] px-5 pb-5 sm:px-7">
+      <header class="settings-header flex flex-wrap items-center justify-between gap-3 py-4">
+        <h1 class="text-xl font-semibold tracking-tight">AutoTranslate</h1>
+        <div class="flex items-center gap-3">
+          <label for="locale" class="text-sm" data-copy="language"></label>
+          <select id="locale" class="control min-w-[7.25rem]">
+            <option value="" data-copy="system"></option>
+            <option value="zh-CN" lang="zh-CN">简体中文</option>
+            <option value="en" lang="en">English</option>
+          </select>
+        </div>
+      </header>
+      <main class="grid gap-3 py-4">
+        <section class="section flex flex-wrap items-center justify-between gap-3" aria-labelledby="live-title">
+          <div class="min-w-0 flex-1">
+            <h2 id="live-title" data-copy="live" class="mb-1"></h2>
+            <p id="status" class="status text-sm" role="status"></p>
+          </div>
+          <button id="toggle" class="button primary" type="button"></button>
+        </section>
+        <section class="section" aria-labelledby="device-title">
+          <h2 id="device-title" data-copy="audio" class="mb-2.5"></h2>
+          <div class="flex flex-wrap items-center gap-2">
+            <select id="device" aria-labelledby="device-title" class="control min-w-0 flex-1"></select>
+            <button id="refresh" class="button" type="button" data-copy="refresh"></button>
+          </div>
+        </section>
+        <section class="section" aria-labelledby="model-title">
+          <h2 id="model-title" data-copy="models" class="mb-2.5"></h2>
+          <input id="model-path" class="control w-full" type="text" readonly
+            aria-labelledby="model-title" aria-describedby="model-help" />
+          <div class="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+            <p id="model-help" class="muted min-w-[10rem] flex-1 text-xs" data-copy="modelHelp"></p>
+            <div class="flex flex-wrap gap-2">
+              <button id="browse" class="button" type="button" data-copy="browse"></button>
+              <button id="download" class="button" type="button"></button>
+            </div>
+          </div>
+        </section>
+        <section class="section" aria-labelledby="appearance-title">
+          <h2 id="appearance-title" data-copy="appearance" class="mb-3"></h2>
+          <div class="grid gap-x-6 gap-y-2.5 sm:grid-cols-2">
+            <div class="appearance-option">
+              <label for="font-size" data-copy="size"></label>
+              <div class="range-row">
+                <input id="font-size" type="range" min="16" max="64" step="1" />
+                <output id="font-size-value" for="font-size"></output>
+              </div>
+            </div>
+            <div class="appearance-option">
+              <label for="opacity" data-copy="opacity"></label>
+              <div class="range-row">
+                <input id="opacity" type="range" min="0" max="100" step="1" />
+                <output id="opacity-value" for="opacity"></output>
+              </div>
+            </div>
+            <div class="appearance-option">
+              <label for="position" data-copy="position"></label>
+              <div class="range-row">
+                <input id="position" type="range" min="0" max="100" step="1" />
+                <output id="position-value" for="position"></output>
+              </div>
+            </div>
+            <div class="appearance-option">
+              <label for="monitor" data-copy="monitor"></label>
+              <select id="monitor" class="control w-full"></select>
+            </div>
+          </div>
+          <div id="preview" class="preview mt-3" lang="zh-CN">
+            <p class="subtitle-surface">字幕会显示在这里。</p>
+          </div>
+        </section>
+      </main>
+      <footer class="flex justify-end">
+        <button id="quit" class="button" type="button" data-copy="exit"></button>
+      </footer>
+    </div>`
+
+  const byId = <T extends HTMLElement>(id: string) => root.querySelector<T>(`#${id}`)!
+  const language = byId<HTMLSelectElement>('locale')
+  const device = byId<HTMLSelectElement>('device')
+  const modelPath = byId<HTMLInputElement>('model-path')
+  const fontSize = byId<HTMLInputElement>('font-size')
+  const opacity = byId<HTMLInputElement>('opacity')
+  const position = byId<HTMLInputElement>('position')
+  const monitor = byId<HTMLSelectElement>('monitor')
+  const toggle = byId<HTMLButtonElement>('toggle')
+  const refresh = byId<HTMLButtonElement>('refresh')
+  const browse = byId<HTMLButtonElement>('browse')
+  const download = byId<HTMLButtonElement>('download')
+  const quit = byId<HTMLButtonElement>('quit')
+  const preview = byId('preview')
+  const statusLine = byId('status')
+  const translatedNodes = root.querySelectorAll<HTMLElement>('[data-copy]')
+  const fixedInputs = [language, device, fontSize, opacity, position, monitor]
+
+  let settings = { ...defaults }
+  let status: Status = { state: 'idle', message: null }
+  let devices: Option[] = []
+  let monitors: Option[] = []
+  let locale = getLocale(settings.locale, navigator.language)
+  let actionError: string | null = null
+  let pending: 'loading' | 'toggle' | 'refresh' | 'browse' | 'download' | 'quit' | null = desktop ? 'loading' : null
+  let lastSave = Promise.resolve(true)
+  let statusRevision = 0
+
+  function message(key: CopyKey) {
+    return copy[locale][key]
+  }
+
+  function showOptions(select: HTMLSelectElement, options: Option[], fallback: CopyKey, selected: string | null) {
+    select.replaceChildren(new Option(message(fallback), ''), ...options.map(({ id, name }) => new Option(name, id)))
+    if (selected && !options.some(({ id }) => id === selected)) select.add(new Option(message('unavailable'), selected))
+    select.value = selected ?? ''
+  }
+
+  function renderStatus() {
+    const errorCode = actionError ?? status.message
+    const errorText = errorCode && Object.hasOwn(copy[locale], errorCode) ? message(errorCode as CopyKey) : message('failed')
+    const active = status.state === 'starting' || status.state === 'running'
+    statusLine.textContent = !desktop ? message('browserOnly') : errorCode ? errorText : message(status.state)
+    statusLine.dataset.state = errorCode ? 'error' : status.state
+    toggle.textContent = message(active ? 'stop' : 'start')
+    download.textContent = message(pending === 'download' ? 'downloading' : 'download')
+    download.setAttribute('aria-busy', String(pending === 'download'))
+
+    toggle.disabled = refresh.disabled = quit.disabled = !desktop || pending !== null
+    browse.disabled = download.disabled = !desktop || pending !== null || active
+    for (const control of fixedInputs) control.disabled = pending === 'loading'
+  }
+
+  function renderLanguage() {
+    locale = getLocale(settings.locale, navigator.language)
+    document.documentElement.lang = locale
+    for (const element of translatedNodes) element.textContent = message(element.dataset.copy as CopyKey)
+    modelPath.placeholder = message('modelPlaceholder')
+    showOptions(device, devices, 'defaultDevice', settings.deviceId)
+    showOptions(monitor, monitors, 'defaultMonitor', settings.monitor)
+    renderStatus()
+  }
+
+  function renderPreview() {
+    const size = fontSize.valueAsNumber
+    const background = opacity.valueAsNumber
+    const vertical = position.valueAsNumber
+    byId('font-size-value').textContent = `${size} px`
+    byId('opacity-value').textContent = `${background}%`
+    byId('position-value').textContent = `${vertical}%`
+    setSubtitleStyle(preview, { ...settings, fontSize: size, opacity: background / 100 })
+  }
+
+  function renderValues() {
+    language.value = settings.locale ? getLocale(settings.locale, navigator.language) : ''
+    modelPath.value = settings.modelDir ?? ''
+    modelPath.title = modelPath.value
+    fontSize.value = String(settings.fontSize)
+    opacity.value = String(Math.round(settings.opacity * 100))
+    position.value = String(settings.position)
+    renderLanguage()
+    renderPreview()
+  }
+
+  function saveSettings(): Promise<boolean> {
+    if (!desktop) return Promise.resolve(true)
+    const snapshot = settings
+    actionError = null
+    lastSave = lastSave.then(async () => {
+      try {
+        await invoke('save_settings', { settings: snapshot })
+        actionError = null
+        renderStatus()
+        return true
+      } catch (error) {
+        actionError = typeof error === 'string' ? error : 'settings_write_failed'
+        renderStatus()
+        return false
+      }
+    })
+    return lastSave
+  }
+
+  function onChange(change: Partial<Settings>) {
+    settings = { ...settings, ...change }
+    void saveSettings()
+  }
+
+  async function loadOptions() {
+    const [nextDevices, nextMonitors] = await Promise.all([
+      invoke<Option[]>('list_devices'),
+      invoke<Option[]>('list_monitors'),
+    ])
+    devices = nextDevices
+    monitors = nextMonitors
+    showOptions(device, devices, 'defaultDevice', settings.deviceId)
+    showOptions(monitor, monitors, 'defaultMonitor', settings.monitor)
+  }
+
+  async function loadStatus() {
+    // Preserve backend events that arrive while the initial snapshot is in flight.
+    const revision = statusRevision
+    const snapshot = await invoke<Status>('get_status')
+    if (revision === statusRevision) status = snapshot
+  }
+
+  async function run(action: NonNullable<typeof pending>, work: () => Promise<void>) {
+    if (pending) return
+    pending = action
+    actionError = null
+    renderStatus()
+    try {
+      await work()
+    } catch (error) {
+      actionError = typeof error === 'string' ? error : 'failed'
+    } finally {
+      pending = null
+      renderStatus()
+    }
+  }
+
+  async function pickModel(command: 'choose_model_dir' | 'prepare_models') {
+    const path = await invoke<string | null>(command)
+    if (!path) return
+    settings = { ...settings, modelDir: path }
+    modelPath.value = path
+    modelPath.title = path
+    await saveSettings()
+  }
+
+  language.addEventListener('change', () => {
+    onChange({ locale: language.value || null })
+    renderLanguage()
+  })
+  device.addEventListener('change', () => onChange({ deviceId: device.value || null }))
+  monitor.addEventListener('change', () => onChange({ monitor: monitor.value || null }))
+  for (const slider of [fontSize, opacity, position]) slider.addEventListener('input', renderPreview)
+  fontSize.addEventListener('change', () => onChange({ fontSize: fontSize.valueAsNumber }))
+  opacity.addEventListener('change', () => onChange({ opacity: opacity.valueAsNumber / 100 }))
+  position.addEventListener('change', () => onChange({ position: position.valueAsNumber }))
+  toggle.addEventListener('click', () => void run('toggle', async () => {
+    if (status.state === 'running' || status.state === 'starting') {
+      await invoke('stop')
+    } else if (await lastSave || await saveSettings()) {
+      await invoke('start')
+    }
+    await loadStatus()
+  }))
+  refresh.addEventListener('click', () => void run('refresh', loadOptions))
+  browse.addEventListener('click', () => void run('browse', () => pickModel('choose_model_dir')))
+  download.addEventListener('click', () => void run('download', () => pickModel('prepare_models')))
+  quit.addEventListener('click', () => void run('quit', async () => {
+    await lastSave
+    await invoke('quit')
+  }))
+
+  renderValues()
+  if (!desktop) return
+
+  try {
+    await listen<Status>('status', ({ payload }) => {
+      status = payload
+      statusRevision += 1
+      renderStatus()
+    })
+    settings = await invoke<Settings>('get_settings')
+    await Promise.all([loadStatus(), loadOptions()])
+  } catch (error) {
+    actionError = typeof error === 'string' ? error : 'failed'
+  } finally {
+    pending = null
+    renderValues()
+  }
+}

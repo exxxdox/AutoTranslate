@@ -1,0 +1,434 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod core;
+mod pipeline;
+mod translation;
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, Monitor, State, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Settings {
+    device_id: Option<String>,
+    model_dir: Option<String>,
+    font_size: u32,
+    opacity: f32,
+    position: u32,
+    monitor: Option<String>,
+    locale: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            device_id: None,
+            model_dir: None,
+            font_size: 34,
+            opacity: 0.75,
+            position: 85,
+            monitor: None,
+            locale: None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Status {
+    state: &'static str,
+    message: Option<&'static str>,
+}
+
+struct Control {
+    settings: Settings,
+    status: Status,
+    run: Option<Arc<AtomicBool>>,
+    subtitle: pipeline::Subtitle,
+}
+
+struct Application {
+    directory: PathBuf,
+    control: Mutex<Control>,
+    session: AtomicU64,
+    preparing_models: AtomicBool,
+}
+
+#[derive(Serialize)]
+struct OptionItem {
+    id: String,
+    name: String,
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, Application>) -> Settings {
+    state.control.lock().unwrap().settings.clone()
+}
+
+#[tauri::command]
+fn save_settings(
+    app: AppHandle,
+    state: State<'_, Application>,
+    settings: Settings,
+) -> Result<(), &'static str> {
+    if !(16..=64).contains(&settings.font_size)
+        || settings.position > 100
+        || !(0.0..=1.0).contains(&settings.opacity)
+        || !matches!(
+            settings.locale.as_deref(),
+            None | Some("en" | "zh" | "zh-CN")
+        )
+    {
+        return Err("invalid_settings");
+    }
+    let mut control = state.control.lock().unwrap();
+    fs::create_dir_all(&state.directory).map_err(|_| "settings_write_failed")?;
+    let temporary = state.directory.join("settings.tmp");
+    let bytes = serde_json::to_vec_pretty(&settings).map_err(|_| "settings_write_failed")?;
+    fs::write(&temporary, bytes).map_err(|_| "settings_write_failed")?;
+    // Replace only after serializing the complete settings file.
+    fs::rename(temporary, state.directory.join("settings.json"))
+        .map_err(|_| "settings_write_failed")?;
+    if control.settings.device_id != settings.device_id
+        || control.settings.model_dir != settings.model_dir
+    {
+        stop_run(&app, &state, &mut control);
+    }
+    let monitor = settings.monitor.clone();
+    control.settings = settings.clone();
+    drop(control);
+    place_overlay(&app, monitor.as_deref());
+    let _ = app.emit("settings", &settings);
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_devices() -> Result<Vec<OptionItem>, &'static str> {
+    tauri::async_runtime::spawn_blocking(|| {
+        audio::devices()
+            .map(|list| {
+                list.into_iter()
+                    .map(|(id, name)| OptionItem { id, name })
+                    .collect()
+            })
+            .map_err(|_| "audio_unavailable")
+    })
+    .await
+    .map_err(|_| "audio_unavailable")?
+}
+
+#[tauri::command]
+fn list_monitors(app: AppHandle) -> Vec<OptionItem> {
+    app.available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|monitor| OptionItem {
+            id: monitor_id(monitor),
+            name: monitor
+                .name()
+                .cloned()
+                .unwrap_or_else(|| monitor_id(monitor)),
+        })
+        .collect()
+}
+
+fn monitor_id(monitor: &Monitor) -> String {
+    format!(
+        "{}:{}:{}",
+        monitor.name().map_or("", String::as_str),
+        monitor.position().x,
+        monitor.position().y
+    )
+}
+
+fn place_overlay(app: &AppHandle, selected: Option<&str>) {
+    let Some(overlay) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let monitor = selected
+        .and_then(|id| {
+            app.available_monitors()
+                .ok()?
+                .into_iter()
+                .find(|monitor| monitor_id(monitor) == id)
+        })
+        .or_else(|| app.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let _ = overlay.set_position(*monitor.position());
+        let _ = overlay.set_size(*monitor.size());
+    }
+}
+
+#[tauri::command]
+async fn choose_model_dir(app: AppHandle) -> Result<Option<String>, &'static str> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .blocking_pick_folder()
+            .map(|file| {
+                file.into_path()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .map_err(|_| "model_picker_failed")
+            })
+            .transpose()
+    })
+    .await
+    .map_err(|_| "model_picker_failed")?
+}
+
+fn worker_path() -> Result<PathBuf, &'static str> {
+    #[cfg(debug_assertions)]
+    {
+        let path = std::env::var_os("AUTO_TRANSLATE_ARGOS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("binaries/argos-worker-x86_64-pc-windows-msvc.exe")
+            });
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let path = std::env::current_exe()
+        .map_err(|_| "translator_unavailable")?
+        .with_file_name("argos-worker.exe");
+    path.is_file()
+        .then_some(path)
+        .ok_or("translator_unavailable")
+}
+
+#[tauri::command]
+async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Application>();
+        if state.preparing_models.swap(true, Relaxed) {
+            return Err("model_setup_failed");
+        }
+        let result = (|| {
+            let path = state.directory.join("models");
+            let status = translation::worker_command(&worker_path()?)
+                .arg("--prepare-models")
+                .arg(&path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map_err(|_| "model_setup_failed")?;
+            if !status.success() {
+                return Err("model_setup_failed");
+            }
+            Ok(path.to_string_lossy().into_owned())
+        })();
+        state.preparing_models.store(false, Relaxed);
+        result
+    })
+    .await
+    .map_err(|_| "model_setup_failed")?
+}
+
+#[tauri::command]
+fn get_status(state: State<'_, Application>) -> Status {
+    state.control.lock().unwrap().status.clone()
+}
+
+#[tauri::command]
+fn get_subtitle(state: State<'_, Application>) -> pipeline::Subtitle {
+    state.control.lock().unwrap().subtitle.clone()
+}
+
+fn update_status(
+    app: &AppHandle,
+    control: &mut Control,
+    state: &'static str,
+    message: Option<&'static str>,
+) {
+    if control.status.state == state && control.status.message == message {
+        return;
+    }
+    control.status = Status { state, message };
+    let _ = app.emit("status", &control.status);
+}
+
+fn show_subtitle(app: &AppHandle, control: &mut Control, subtitle: pipeline::Subtitle) {
+    // The initial subtitle can arrive while the hidden WebView is still loading.
+    control.subtitle = subtitle;
+    let subtitle = &control.subtitle;
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        if subtitle.stage != "clear" {
+            let _ = overlay.show();
+        }
+        let _ = app.emit_to("overlay", "subtitle", subtitle);
+        if subtitle.stage == "clear" {
+            let _ = overlay.hide();
+        }
+    }
+}
+
+#[tauri::command]
+fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static str> {
+    let mut control = state.control.lock().unwrap();
+    if control.run.is_some() {
+        return Err("pipeline_busy");
+    }
+    let models = control
+        .settings
+        .model_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.directory.join("models"));
+    let worker = worker_path()?;
+    let device = control.settings.device_id.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    control.run = Some(Arc::clone(&stop));
+    state.session.fetch_add(1, Relaxed);
+    update_status(&app, &mut control, "starting", None);
+    drop(control);
+    std::thread::spawn(move || {
+        let state = app.state::<Application>();
+        let result = pipeline::run(
+            pipeline::Inputs {
+                model_dir: &models,
+                worker: &worker,
+                device: device.as_deref(),
+                stop: &stop,
+                session: &state.session,
+            },
+            |event| {
+                let mut control = state.control.lock().unwrap();
+                if stop.load(Relaxed) {
+                    return;
+                }
+                match event {
+                    pipeline::Event::Subtitle(subtitle) => {
+                        show_subtitle(&app, &mut control, subtitle)
+                    }
+                    pipeline::Event::Running(warning) => {
+                        update_status(&app, &mut control, "running", warning)
+                    }
+                }
+            },
+        );
+        let mut control = state.control.lock().unwrap();
+        control.run = None;
+        let session = state.session.fetch_add(1, Relaxed) + 1;
+        show_subtitle(&app, &mut control, pipeline::Subtitle::clear(session, 0));
+        match result {
+            Err(code) if control.status.state != "idle" => {
+                update_status(&app, &mut control, "error", Some(code))
+            }
+            _ => update_status(&app, &mut control, "idle", None),
+        }
+    });
+    Ok(())
+}
+
+fn stop_run(app: &AppHandle, state: &Application, control: &mut Control) {
+    if let Some(run) = &control.run {
+        run.store(true, Relaxed);
+        let session = state.session.fetch_add(1, Relaxed) + 1;
+        show_subtitle(app, control, pipeline::Subtitle::clear(session, 0));
+    }
+    update_status(app, control, "idle", None);
+}
+
+#[tauri::command]
+fn stop(app: AppHandle, state: State<'_, Application>) {
+    stop_run(&app, &state, &mut state.control.lock().unwrap());
+}
+
+#[tauri::command]
+async fn quit(app: AppHandle) {
+    let state = app.state::<Application>();
+    stop_run(&app, &state, &mut state.control.lock().unwrap());
+    let worker_app = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        // Let the translation child observe cancellation before exiting the process.
+        for _ in 0..40 {
+            if worker_app
+                .state::<Application>()
+                .control
+                .lock()
+                .unwrap()
+                .run
+                .is_none()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .await;
+    app.exit(0);
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("settings") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            save_settings,
+            list_devices,
+            list_monitors,
+            choose_model_dir,
+            prepare_models,
+            get_status,
+            get_subtitle,
+            start,
+            stop,
+            quit
+        ])
+        .setup(|app| {
+            let directory = app.path().app_data_dir()?;
+            #[cfg(debug_assertions)]
+            let directory = std::env::var_os("AUTOTRANSLATE_TEST_DATA")
+                .map(PathBuf::from)
+                .unwrap_or(directory);
+            let settings: Settings = fs::read(directory.join("settings.json"))
+                .ok()
+                .and_then(|data| serde_json::from_slice(&data).ok())
+                .unwrap_or_default();
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                overlay.set_ignore_cursor_events(true)?;
+                place_overlay(app.handle(), settings.monitor.as_deref());
+            }
+            app.manage(Application {
+                directory,
+                control: Mutex::new(Control {
+                    settings,
+                    status: Status {
+                        state: "idle",
+                        message: None,
+                    },
+                    run: None,
+                    subtitle: pipeline::Subtitle::clear(0, 0),
+                }),
+                session: AtomicU64::new(0),
+                preparing_models: AtomicBool::new(false),
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "settings"
+                && let WindowEvent::CloseRequested { api, .. } = event
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("failed to run AutoTranslate");
+}

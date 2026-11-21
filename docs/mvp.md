@@ -1,0 +1,34 @@
+# 在 Windows 上构建和验证 AutoTranslate
+
+## 构建环境
+
+开发环境使用 Windows 11 x64、Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK、CMake、LLVM 的 libclang、Node.js、pnpm 和 uv。Rust 在构建时通过 libclang 生成 Windows 版 Whisper 绑定。如果构建工具找不到 libclang，设置 `LIBCLANG_PATH` 指向 `libclang.dll` 所在目录。前端使用 WebView2。翻译进程构建使用 Windows x64 Python 3.12，安装包会携带 Python 运行时。建议从已配置 x64 编译器的 Visual Studio 开发者终端运行。使用 Ninja 时，需将 Ninja 加入 PATH。
+
+```powershell
+pnpm install --frozen-lockfile
+pwsh -NoProfile -File scripts/build-sidecar.ps1
+pnpm tauri build --config src-tauri/tauri.bundle.json
+```
+
+NSIS 安装程序在 `src-tauri/target/release/bundle/nsis`。构建需使用上述 Tauri 配置将已生成的 Argos 可执行文件加入安装包。开发时可用 `pnpm tauri dev`，会复用同一个本地翻译进程构建产物。
+
+## 准备模型
+
+安装后打开设置，选择「下载模型」。下载完成后设置页会选中模型目录。已经准备好的模型可以通过「选择文件夹」直接使用。模型根目录应包含 `ggml-base.bin`、`ggml-silero-v6.2.0.bin` 和 `argos` 子目录。
+
+网络环境无法访问某个官方模型源时，可将 [模型清单](../sidecar/model-sources.json) 列出的文件放入同一个目录，按 [翻译进程说明](../sidecar/README.md) 校验、导入，再在设置中选择准备好的模型根目录。安装、模型和 WebView2 就绪后，可断网启动、播放并翻译。
+
+## 验证
+
+```powershell
+pnpm test
+pnpm build
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+python -B -m unittest discover -s sidecar -v
+```
+
+Rust 测试中的 `system_audio_reaches_chinese_subtitles` 会实际播放指定 WAV 并监听默认输出设备，默认跳过。执行前选择可正常播放的输出设备，设好 `AUTOTRANSLATE_SMOKE_MODELS`、`AUTOTRANSLATE_SMOKE_WORKER`、`AUTOTRANSLATE_SMOKE_WAV`，分别指向模型目录、翻译进程 EXE 和 whisper.cpp 的 `jfk.wav` 测试素材。运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml system_audio_reaches_chinese_subtitles -- --ignored`。
+
+MVP 已通过默认输出设备回放英语样本到中文字幕的实测。使用本地语音合成的一条长对白，真实 Tauri 浮层先显示临时译文，再显示同段定稿，并在停止时清屏。NSIS 安装包已通过归档完整性校验，包含应用和 Argos 工作进程。
+
+首版的 1–3 秒是普通对白定稿目标。在参考电脑上用实际影片验证字幕延迟、日语和韩语转译质量、拖动后的字幕恢复、耳机切换、多屏缩放与无边框全屏覆盖。

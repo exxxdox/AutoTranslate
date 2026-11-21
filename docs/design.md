@@ -14,7 +14,7 @@
 
 | 模块 | 设计 |
 | --- | --- |
-| 回环采集 | Rust 通过 Windows API 读取默认或指定的播放端点。采集线程及时复制音频并释放系统缓冲区。默认端点变更时重新连接。手动选择的端点断开时，等待该设备恢复或用户改选，并在设置里显示状态。采集时使用 WASAPI 的性能计数器时间戳和流中断标志。 [WASAPI 采集接口](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) |
+| 回环采集 | Rust 通过 `wasapi` 调用 Windows API 读取默认或指定的播放端点。采集线程及时复制音频并释放系统缓冲区。默认端点变更时重新连接。手动选择的端点断开时，等待该设备恢复或用户改选，并在设置里显示状态。MVP 使用 WASAPI 流中断标志和收到音频时的单调时钟。 [WASAPI 采集接口](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) |
 | 音频处理 | 将端点 PCM 转为 16 kHz 单声道，保留单调时钟上的采集时间和是否发生流中断。用短缓冲保留开口前导。VAD 负责判断发声和停顿，连续对白达到时长上限时切段。音乐、音效和重叠说话仍可能混入。 |
 | ASR | CPU 首发采用 Whisper Base 多语言版候选。模型常驻，短段结束时转写一次。长段在后台取累计音频快照，比对连续结果的共同稳定前缀。每段独立检测语种，低置信或很短的片段可参考邻段，高置信的新语种直接走相应路线。 |
 | 语言与翻译 | 普通话原文经繁简归一后直接显示。英语用 Argos 直接译为简体中文，日语和韩语经英语中转。缺对应路线时跳过该段，并在设置提示。随安装包分发的 Python + Argos 进程启动后复用模型。 |
@@ -49,8 +49,7 @@
 | 用途 | 建议依赖 | 选型状态 |
 | --- | --- | --- |
 | 桌面壳与前端 | Rust stable、Cargo、Tauri 2、WebView2、Node.js LTS、TypeScript strict、Vite、Tailwind CSS、pnpm | Rust 与 Tauri 为讨论确定的方向。两页共用一套静态前端，首版可用原生 TypeScript。具体版本在第一次可重复构建时锁定。 [Tauri 构建依赖](https://v2.tauri.app/start/prerequisites/) |
-| Windows 音频 | Microsoft `windows` crate，WASAPI、COM、设备通知 | 建议直接调用，便于控制端点切换和流中断。 [Windows Rust API](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/Audio/index.html) |
-| 重采样 | Rust `rubato` 候选 | 通过音质、CPU 与输入采样率覆盖测试决定版本。 [rubato](https://github.com/HEnquist/rubato/) |
+| Windows 音频和重采样 | `wasapi`，WASAPI 回环与 COM | 共享模式由 Windows 音频引擎完成下混和重采样。MVP 每 500 毫秒检查默认输出端点。 [Windows Rust API](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/Audio/index.html) |
 | VAD 和 ASR | Silero VAD、`whisper-rs`、whisper.cpp、Whisper Base 多语模型，开发机需有 MSVC 和原生构建工具 | 优先核对所选绑定的 VAD 接口并做低延迟分段试验。用同一组样本比较基础版和量化权重后再定随包模型。 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) · [whisper-rs 项目](https://codeberg.org/tazz4843/whisper-rs) |
 | 本地翻译 | Argos Translate 随安装包分发为常驻进程，包含 Python 运行时和锁定版本所需的 CTranslate2、分词及断句资源，经本地标准输入输出与 Rust 通信 | 首版选型已确认。验证 Windows 配套依赖、断网首译、日语和韩语转译质量、语言包许可和安装体积。 [Argos 翻译库](https://github.com/argosopentech/argos-translate) · [语言包索引](https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json) · [Tauri Sidecar](https://v2.tauri.app/develop/sidecar/) |
 | 繁简转换 | OpenCC 兼容的离线转换组件 | 验证繁体输出和专名后定绑定。 [OpenCC](https://github.com/BYVoid/OpenCC) |

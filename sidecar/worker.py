@@ -1,0 +1,115 @@
+import argparse
+import contextlib
+import json
+import os
+import sys
+from pathlib import Path
+
+from models import install_models
+
+
+ROUTES = (('en', 'zh'), ('ja', 'en'), ('ko', 'en'))
+MAX_SUBTITLE_LENGTH = 4096
+
+
+def translate_subtitle(language, text, translate, simplify):
+    if language == 'zh':
+        return simplify(text)
+    if language in ('ja', 'ko'):
+        text = translate(text, language, 'en')
+    elif language != 'en':
+        raise LookupError('unsupported_language')
+    return simplify(translate(text, 'en', 'zh'))
+
+
+def serve(incoming, outgoing, translate, check_ready=lambda: None):
+    for line in incoming:
+        request_id = None
+        try:
+            request = json.loads(line)
+            if isinstance(request, dict) and type(request.get('id')) is int:
+                request_id = request['id']
+            if request_id is None or request_id < 0:
+                raise ValueError
+            language = request.get('language')
+            text = request.get('text')
+            if not isinstance(language, str) or not isinstance(text, str) or len(text) > MAX_SUBTITLE_LENGTH:
+                raise ValueError
+        except ValueError:
+            result = {'error': 'invalid_request'}
+        else:
+            try:
+                if request_id == 0 and language == text == '':
+                    check_ready()
+                    result = {'text': ''}
+                else:
+                    result = {'text': translate(language, text)}
+            except LookupError as error:
+                code = error.args[0] if error.args else None
+                result = {'error': code if code in ('missing_models', 'unsupported_language') else 'translation_failed'}
+            except Exception:
+                # Inference exceptions can contain the private text. Keep the response generic.
+                result = {'error': 'translation_failed'}
+        outgoing.write(json.dumps({'id': request_id, **result}, ensure_ascii=False) + '\n')
+        outgoing.flush()
+
+
+def main(packages_dir):
+    packages_dir = Path(packages_dir).resolve()
+    runtime_dir = packages_dir.parent / 'argos-runtime'
+    # Keep Argos isolated from globally installed packages and settings and force offline inference.
+    os.environ.update({
+        'XDG_DATA_HOME': str(runtime_dir),
+        'XDG_CONFIG_HOME': str(runtime_dir),
+        'XDG_CACHE_HOME': str(runtime_dir),
+        'ARGOS_PACKAGES_DIR': str(packages_dir),
+        'ARGOS_MODEL_PROVIDER': 'OPENNMT',
+        'ARGOS_DEVICE_TYPE': 'cpu',
+        'ARGOS_CHUNK_TYPE': 'NONE',
+        'ARGOS_INTRA_THREADS': '2',
+        'ARGOS_DEBUG': '0',
+    })
+    sys.stdin.reconfigure(encoding='utf-8')
+    sys.stdout.reconfigure(encoding='utf-8', newline='\n')
+    outgoing = sys.stdout
+    # Argos diagnostics must never enter the parent process's JSON stream.
+    with contextlib.redirect_stdout(sys.stderr):
+        from argostranslate.package import get_installed_packages
+        from argostranslate.translate import translate
+        from opencc import OpenCC
+
+        simplify = OpenCC('t2s').convert
+
+        def available_routes():
+            return {(package.from_code, package.to_code) for package in get_installed_packages()
+                    if package.type == 'translate' and (package.package_path / 'model' / 'model.bin').is_file()}
+
+        routes = available_routes()
+
+        def check_ready():
+            if not set(ROUTES).issubset(routes):
+                raise LookupError('missing_models')
+
+        def translate_route(text, source, target):
+            if (source, target) not in routes:
+                raise LookupError('missing_models')
+            return translate(text, source, target)
+
+        serve(sys.stdin, outgoing, lambda language, text: translate_subtitle(language, text, translate_route, simplify), check_ready)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='AutoTranslate local translation worker')
+    parser.add_argument('packages_dir', nargs='?', type=Path)
+    parser.add_argument('--prepare-models', metavar='MODEL_ROOT', type=Path)
+    parser.add_argument('--from-directory', metavar='MODEL_ARCHIVES', type=Path)
+    args = parser.parse_args()
+    if args.prepare_models and not args.packages_dir:
+        try:
+            install_models(args.prepare_models, args.from_directory)
+        except (OSError, ValueError) as error:
+            sys.exit(str(error))
+    elif args.packages_dir and not (args.prepare_models or args.from_directory):
+        main(args.packages_dir)
+    else:
+        parser.error('Provide either the local Argos packages directory or --prepare-models')
