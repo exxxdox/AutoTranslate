@@ -1,8 +1,11 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { copy, type CopyKey } from './copy'
-import { defaults, setSubtitleStyle, type Option, type Settings, type Status } from './desktop'
+import { defaults, setSubtitleStyle, type Option, type Settings, type Status, type Timing } from './desktop'
 import { getLocale } from './presentation'
+
+const timingFields = ['speechMs', 'segmentationMs', 'asrQueueMs', 'asrMs',
+  'translationQueueMs', 'translationMs', 'dispatchMs', 'endToDispatchMs'] as const satisfies readonly (keyof Timing)[]
 
 export async function renderSettings(root: HTMLElement, desktop: boolean) {
   document.body.dataset.view = 'settings'
@@ -27,6 +30,16 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
             <p id="backend" class="muted mt-1 text-xs" hidden></p>
           </div>
           <button id="toggle" class="button primary" type="button"></button>
+        </section>
+        <section class="section" aria-labelledby="timing-title">
+          <h2 id="timing-title" data-copy="timing"></h2>
+          <p id="timing-empty" class="muted mt-1 text-xs" data-copy="timingEmpty"></p>
+          <dl id="timing" class="mt-2 grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-4" hidden>
+            ${timingFields.map(key => `<div>
+              <dt class="muted" data-copy="${key}"></dt>
+              <dd class="mt-0.5 font-medium tabular-nums" data-timing="${key}"></dd>
+            </div>`).join('')}
+          </dl>
         </section>
         <section class="section" aria-labelledby="device-title">
           <h2 id="device-title" data-copy="audio" class="mb-2.5"></h2>
@@ -111,12 +124,16 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const preview = byId('preview')
   const statusLine = byId('status')
   const backendLine = byId('backend')
+  const timingGrid = byId('timing')
+  const timingEmpty = byId('timing-empty')
+  const timingValues = timingFields.map(key => root.querySelector<HTMLElement>(`[data-timing="${key}"]`)!)
   const acceleration = byId<HTMLSelectElement>('acceleration')
   const translatedNodes = root.querySelectorAll<HTMLElement>('[data-copy]')
   const fixedInputs = [language, device, fontSize, opacity, position, monitor]
 
   let settings = { ...defaults }
   let status: Status = { state: 'idle', message: null, backend: null }
+  let timing: Timing | null = null
   let devices: Option[] = []
   let monitors: Option[] = []
   let locale = getLocale(settings.locale, navigator.language)
@@ -124,6 +141,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   let pending: 'loading' | 'toggle' | 'refresh' | 'browse' | 'download' | 'quit' | null = desktop ? 'loading' : null
   let lastSave = Promise.resolve(true)
   let statusRevision = 0
+  let timingRevision = 0
 
   function message(key: CopyKey) {
     return copy[locale][key]
@@ -162,6 +180,16 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     showOptions(device, devices, 'defaultDevice', settings.deviceId)
     showOptions(monitor, monitors, 'defaultMonitor', settings.monitor)
     renderStatus()
+    renderTiming()
+  }
+
+  function renderTiming() {
+    timingGrid.hidden = timing === null
+    timingEmpty.hidden = timing !== null
+    const format = new Intl.NumberFormat(locale)
+    timingFields.forEach((key, index) => {
+      timingValues[index].textContent = timing ? `${format.format(timing[key])} ms` : ''
+    })
   }
 
   function renderPreview() {
@@ -228,6 +256,13 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     if (revision === statusRevision) status = snapshot
   }
 
+  async function loadTiming() {
+    // A timing event or reset can arrive while the initial snapshot is in flight.
+    const revision = timingRevision
+    const snapshot = await invoke<Timing | null>('get_timing')
+    if (revision === timingRevision) timing = snapshot
+  }
+
   async function run(action: NonNullable<typeof pending>, work: () => Promise<void>) {
     if (pending) return
     pending = action
@@ -283,13 +318,20 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   if (!desktop) return
 
   try {
-    await listen<Status>('status', ({ payload }) => {
-      status = payload
-      statusRevision += 1
-      renderStatus()
-    })
+    await Promise.all([
+      listen<Status>('status', ({ payload }) => {
+        status = payload
+        statusRevision += 1
+        renderStatus()
+      }),
+      listen<Timing | null>('timing', ({ payload }) => {
+        timing = payload
+        timingRevision += 1
+        renderTiming()
+      }),
+    ])
     settings = await invoke<Settings>('get_settings')
-    await Promise.all([loadStatus(), loadOptions()])
+    await Promise.all([loadStatus(), loadOptions(), loadTiming()])
   } catch (error) {
     actionError = typeof error === 'string' ? error : 'failed'
   } finally {

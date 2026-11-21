@@ -17,6 +17,19 @@ export type Status = {
   backend: 'cpu' | 'gpu' | null
 }
 
+export type Timing = {
+  session: number
+  segment: number
+  speechMs: number
+  segmentationMs: number
+  asrQueueMs: number
+  asrMs: number
+  translationQueueMs: number
+  translationMs: number
+  dispatchMs: number
+  endToDispatchMs: number
+}
+
 export const defaults: Settings = {
   deviceId: null,
   modelDir: null,

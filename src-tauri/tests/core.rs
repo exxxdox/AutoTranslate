@@ -1,68 +1,79 @@
 #[path = "../src/core.rs"]
 mod core;
 
-use core::{Gate, Phase, Queue, Segmenter, stable_prefix};
+use core::{Gate, Queue, Segmenter};
 use std::time::{Duration, Instant};
 
 #[test]
-fn previews_require_a_stable_prefix_at_a_word_boundary() {
-    assert_eq!(
-        stable_prefix("I want to see you", "I want to see that"),
-        "I want to see"
-    );
-    assert_eq!(stable_prefix("somewhere new", "someone new"), "");
-    assert_eq!(
-        stable_prefix("どうしてここに", "どうしてここに来たの"),
-        "どうしてここに"
-    );
-}
-
-#[test]
-fn newer_preview_waits_and_late_results_cannot_roll_back() {
+fn late_or_duplicate_subtitles_cannot_restore_expired_text() {
     let now = Instant::now();
     let expiry = now + Duration::from_secs(1);
     let mut gate = Gate::new(4);
-    assert!(gate.accept(4, 1, Phase::Preview, now, expiry));
-    assert!(!gate.accept(4, 2, Phase::Preview, now, expiry));
-    assert!(gate.accept(4, 1, Phase::Final, now, expiry));
-    assert!(!gate.accept(4, 1, Phase::Preview, now, expiry));
-    assert!(gate.accept(4, 2, Phase::Final, now, expiry));
-    assert!(!gate.accept(3, 3, Phase::Final, now, expiry));
-    assert!(!gate.accept(4, 3, Phase::Final, expiry, expiry));
+    assert!(gate.accept(4, 1, now, expiry));
+    assert!(!gate.accept(4, 1, now, expiry));
+    assert!(gate.accept(4, 2, now, expiry));
+    assert!(!gate.accept(3, 3, now, expiry));
+    assert!(!gate.accept(4, 3, expiry, expiry));
     assert!(gate.expire(expiry));
-    assert!(!gate.accept(4, 1, Phase::Final, now, expiry));
+    assert!(!gate.accept(4, 2, now, expiry));
 }
 
 #[test]
-fn final_work_preempts_previews_and_the_queue_stays_bounded() {
+fn the_queue_discards_the_oldest_job_when_full() {
     let mut queue = Queue::new(2);
-    queue.push(1, Phase::Preview, "old preview");
-    queue.push(1, Phase::Preview, "replacement");
-    queue.push(2, Phase::Preview, "other");
-    queue.push(1, Phase::Final, "final");
-    assert_eq!(queue.pop(), Some("final"));
-    assert_eq!(queue.pop(), Some("other"));
+    queue.push("oldest");
+    queue.push("next");
+    queue.push("newest");
+    assert_eq!(queue.pop(), Some("next"));
+    assert_eq!(queue.pop(), Some("newest"));
     assert_eq!(queue.pop(), None);
 }
 
 #[test]
-fn speech_segment_previews_then_finishes_on_silence() {
+fn no_job_is_created_before_the_silence_boundary() {
     let mut segmenter = Segmenter::default();
-    let frame = [0.2; 1600];
-    let mut previews = Vec::new();
-    for _ in 0..25 {
-        if let Some(job) = segmenter.push(&frame, true) {
-            assert_eq!(job.phase, Phase::Preview);
-            previews.push(job);
-        }
+    let start = Instant::now();
+    let speech_end = start + Duration::from_millis(2500);
+    for index in 1..=25 {
+        assert!(
+            segmenter
+                .push(
+                    &[0.2; 1600],
+                    true,
+                    start + Duration::from_millis(index * 100)
+                )
+                .is_none()
+        );
     }
-    assert!(previews.len() >= 2);
-    let mut final_job = None;
-    for _ in 0..5 {
-        final_job = segmenter.push(&[0.0; 1600], false).or(final_job);
+    for index in 1..5 {
+        assert!(
+            segmenter
+                .push(
+                    &[0.0; 1600],
+                    false,
+                    speech_end + Duration::from_millis(index * 100)
+                )
+                .is_none()
+        );
     }
-    let final_job = final_job.unwrap();
-    assert_eq!(final_job.segment, previews[0].segment);
-    assert_eq!(final_job.phase, Phase::Final);
-    assert!(final_job.samples.len() > previews.last().unwrap().samples.len());
+    let job = segmenter
+        .push(&[0.0; 1600], false, speech_end + Duration::from_millis(500))
+        .unwrap();
+    assert_eq!(job.segment, 1);
+    assert_eq!(job.speech_end, speech_end);
+    assert_eq!(job.speech_ms, 2500);
+    assert_eq!(job.samples.len(), 26 * 1600);
+}
+
+#[test]
+fn continuous_speech_emits_once_at_the_six_second_limit() {
+    let mut segmenter = Segmenter::default();
+    let now = Instant::now();
+    for _ in 0..59 {
+        assert!(segmenter.push(&[0.2; 1600], true, now).is_none());
+    }
+    let job = segmenter.push(&[0.2; 1600], true, now).unwrap();
+    assert_eq!(job.speech_ms, 6000);
+    assert_eq!(job.speech_end, now);
+    assert!(segmenter.push(&[0.2; 1600], true, now).is_none());
 }

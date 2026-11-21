@@ -43,6 +43,8 @@ RTX 3070 Ti 真机测试已从 WASAPI 回环、Vulkan 转写和 Argos 翻译生�
 
 ## 验证
 
+设置页的「最近一条字幕耗时」来自实际播放。`pnpm tauri dev` 启动后，每条已投递的定稿也会在终端输出一行以 `[subtitle timing]` 开头的 JSON。`speechMs` 是 VAD 判为语音的总时长，`endToDispatchMs` 从收到最后一个判为语音的音频帧计到字幕事件投递，包含分段收尾、排队、识别和翻译。停止后面板保留最后一条结果。日志只包含耗时、会话号和片段编号。
+
 ```powershell
 pnpm test
 pnpm build
@@ -52,6 +54,6 @@ python -B -m unittest discover -s sidecar -v
 
 Rust 测试中的 `system_audio_reaches_chinese_subtitles` 会实际播放指定 WAV 并监听默认输出设备，默认跳过。执行前选择可正常播放的输出设备，设好 `AUTOTRANSLATE_SMOKE_MODELS`、`AUTOTRANSLATE_SMOKE_WORKER`、`AUTOTRANSLATE_SMOKE_WAV`，分别指向模型目录、翻译进程 EXE 和 whisper.cpp 的 `jfk.wav` 测试素材。运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml system_audio_reaches_chinese_subtitles -- --ignored`。
 
-MVP 已通过默认输出设备回放英语样本到中文字幕的实测。使用本地语音合成的一条长对白，真实 Tauri 浮层先显示临时译文，再显示同段定稿，并在停止时清屏。NSIS 安装包已通过归档完整性校验，包含应用和 Argos 工作进程。
+MVP 已通过默认输出设备回放英语样本到中文字幕的实测。当前浮层在片段收尾后显示定稿，停止时清屏。NSIS 安装包已通过归档完整性校验，包含应用和 Argos 工作进程。
 
 首版的 1–3 秒是普通对白定稿目标。在参考电脑上用实际影片验证字幕延迟、日语和韩语转译质量、拖动后的字幕恢复、耳机切换、多屏缩放与无边框全屏覆盖。

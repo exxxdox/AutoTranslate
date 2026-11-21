@@ -1,5 +1,6 @@
 use crate::asr::{self, Acceleration, Backend};
-use crate::core::{AudioJob, Gate, Phase, Queue, Segmenter, stable_prefix};
+use crate::core::{AudioJob, Gate, Queue, Segmenter};
+use crate::timing::SegmentClock;
 use crate::translation::{TranslationError, Translator};
 use serde::Serialize;
 use std::path::Path;
@@ -35,25 +36,25 @@ impl Subtitle {
 }
 
 pub enum Event {
-    Subtitle(Subtitle),
+    Subtitle(Subtitle, Option<SegmentClock>),
     Running(Backend, Option<&'static str>),
 }
 
 struct Job<T> {
     session: u64,
     segment: u64,
-    phase: Phase,
     deadline: Instant,
+    clock: SegmentClock,
     data: T,
 }
 
 impl<T> Job<T> {
-    fn with_data<U>(&self, data: U) -> Job<U> {
+    fn with_data<U>(self, data: U) -> Job<U> {
         Job {
             session: self.session,
             segment: self.segment,
-            phase: self.phase,
             deadline: self.deadline,
+            clock: self.clock,
             data,
         }
     }
@@ -63,7 +64,6 @@ impl<T> Job<T> {
     }
 }
 
-#[derive(Clone)]
 struct Text {
     language: &'static str,
     value: String,
@@ -217,21 +217,18 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             && job.live(session) =>
                     {
                         let now = Instant::now();
-                        let hold = if job.phase == Phase::Preview { 3 } else { 4 };
-                        let expiry = job.deadline.min(now + Duration::from_secs(hold));
-                        if gate.accept(job.session, job.segment, job.phase, now, expiry) {
+                        let expiry = job.deadline.min(now + Duration::from_secs(4));
+                        if gate.accept(job.session, job.segment, now, expiry) {
                             visible_segment = job.segment;
-                            let stage = if job.phase == Phase::Preview {
-                                "preview"
-                            } else {
-                                "final"
-                            };
-                            emit(Event::Subtitle(Subtitle {
-                                text: job.data,
-                                stage,
-                                session: active_session,
-                                segment: visible_segment,
-                            }));
+                            emit(Event::Subtitle(
+                                Subtitle {
+                                    text: job.data,
+                                    stage: "final",
+                                    session: active_session,
+                                    segment: visible_segment,
+                                },
+                                Some(job.clock),
+                            ));
                         }
                     }
                     Output::Text(_) => {}
@@ -241,10 +238,10 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 break;
             }
             if gate.expire(Instant::now()) {
-                emit(Event::Subtitle(Subtitle::clear(
-                    active_session,
-                    visible_segment,
-                )));
+                emit(Event::Subtitle(
+                    Subtitle::clear(active_session, visible_segment),
+                    None,
+                ));
             }
             let packet = match packets_rx.recv_timeout(TICK) {
                 Ok(packet) => Some(packet),
@@ -263,7 +260,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 visible_segment = 0;
                 *asr_jobs.lock().unwrap() = Queue::new(4);
                 *translation_jobs.lock().unwrap() = Queue::new(4);
-                emit(Event::Subtitle(Subtitle::clear(active_session, 0)));
+                emit(Event::Subtitle(Subtitle::clear(active_session, 0), None));
             }
             let Some(packet) = packet.filter(|packet| packet.generation == generation) else {
                 continue;
@@ -288,22 +285,24 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     .any(|value| *value >= 0.5);
                 if let Some(AudioJob {
                     segment,
-                    phase,
+                    speech_ms,
+                    speech_end,
                     samples,
-                }) = segmenter.push(frame, speech)
+                }) = segmenter.push(frame, speech, packet.timestamp)
                 {
-                    let budget = if phase == Phase::Preview { 4 } else { 6 };
-                    asr_jobs.lock().unwrap().push(
+                    asr_jobs.lock().unwrap().push(Job {
+                        session: active_session,
                         segment,
-                        phase,
-                        Job {
-                            session: active_session,
+                        deadline: packet.timestamp + Duration::from_secs(6),
+                        clock: SegmentClock::new(
+                            active_session,
                             segment,
-                            phase,
-                            deadline: packet.timestamp + Duration::from_secs(budget),
-                            data: samples,
-                        },
-                    );
+                            speech_ms,
+                            speech_end,
+                            Instant::now(),
+                        ),
+                        data: samples,
+                    });
                 }
             }
             if result.is_err() {
@@ -327,22 +326,15 @@ fn recognize(
     output: mpsc::Sender<Output>,
 ) {
     let threads = asr_threads();
-    let mut previous: Option<(u64, u64, Text, bool)> = None;
     while !stop.load(Relaxed) {
         let job = jobs.lock().unwrap().pop();
-        let Some(job) = job else {
+        let Some(mut job) = job else {
             thread::sleep(TICK);
             continue;
         };
         if !job.live(session) {
             continue;
         }
-        if previous.as_ref().is_some_and(|(epoch, id, _, sent)| {
-            *epoch == job.session && *id == job.segment && *sent && job.phase == Phase::Preview
-        }) {
-            continue;
-        }
-        #[cfg(test)]
         let decode_start = Instant::now();
         let mut decoded = state.full(asr::params_for("auto", threads), &job.data);
         if decoded.is_err() && backend == Backend::Gpu && !stop.load(Relaxed) {
@@ -350,7 +342,6 @@ fn recognize(
                 Ok((cpu, _, _)) => {
                     *state = cpu;
                     backend = Backend::Cpu;
-                    previous = None;
                     let _ = output.send(Output::CpuFallback);
                     if job.live(session) {
                         decoded = state.full(asr::params_for("auto", threads), &job.data);
@@ -367,18 +358,8 @@ fn recognize(
             continue;
         }
         let language = whisper_rs::get_lang_str(state.full_lang_id_from_state()).unwrap_or("");
-        #[cfg(test)]
-        eprintln!(
-            "ASR: {:?}, {}ms audio, {}ms compute, {language}, {} segments",
-            job.phase,
-            job.data.len() / 16,
-            decode_start.elapsed().as_millis(),
-            state.full_n_segments()
-        );
         if !matches!(language, "zh" | "en" | "ja" | "ko") {
-            if job.phase == Phase::Final {
-                let _ = output.send(Output::Warning("unsupported_language"));
-            }
+            let _ = output.send(Output::Warning("unsupported_language"));
             continue;
         }
         let value = state
@@ -390,30 +371,11 @@ fn recognize(
         if value.is_empty() || !job.live(session) {
             continue;
         }
-        let text = Text { language, value };
-        let ready = if job.phase == Phase::Final {
-            previous = None;
-            Some(text)
-        } else {
-            let preview = previous.as_ref().and_then(|(epoch, id, prior, _)| {
-                if *epoch != job.session || *id != job.segment || prior.language != text.language {
-                    return None;
-                }
-                let prefix = stable_prefix(&prior.value, &text.value);
-                (prefix.chars().count() >= 5).then(|| Text {
-                    language,
-                    value: prefix.to_owned(),
-                })
-            });
-            previous = Some((job.session, job.segment, text, preview.is_some()));
-            preview
-        };
-        if let Some(text) = ready {
-            translation
-                .lock()
-                .unwrap()
-                .push(job.segment, job.phase, job.with_data(text));
-        }
+        job.clock.recognized(decode_start, Instant::now());
+        translation
+            .lock()
+            .unwrap()
+            .push(job.with_data(Text { language, value }));
     }
 }
 
@@ -433,14 +395,17 @@ fn translate(
     let mut restarted = false;
     while !stop.load(Relaxed) {
         let job = jobs.lock().unwrap().pop();
-        let Some(job) = job else {
+        let Some(mut job) = job else {
             thread::sleep(TICK);
             continue;
         };
         if !job.live(session) {
             continue;
         }
-        match translator.translate(job.data.language, &job.data.value, stop) {
+        let translation_start = Instant::now();
+        let translated = translator.translate(job.data.language, &job.data.value, stop);
+        job.clock.translated(translation_start, Instant::now());
+        match translated {
             Ok(text) if !text.trim().is_empty() && job.live(session) => {
                 let _ = output.send(Output::Warning(""));
                 let _ = output.send(Output::Text(job.with_data(text)));
@@ -596,7 +561,20 @@ mod tests {
                     receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 {
                     match event {
-                        Event::Subtitle(subtitle) if subtitle.stage == "final" => {
+                        Event::Subtitle(subtitle, clock) if subtitle.stage == "final" => {
+                            let timing = clock
+                                .ok_or("Final subtitle is missing stage timings")?
+                                .dispatched(Instant::now());
+                            let fields =
+                                serde_json::to_value(&timing).map_err(|error| error.to_string())?;
+                            if fields["session"].as_u64() != Some(subtitle.session)
+                                || fields["segment"].as_u64() != Some(subtitle.segment)
+                                || fields["speechMs"].as_u64().unwrap_or(0) == 0
+                                || fields["endToDispatchMs"].as_u64().unwrap_or(0) == 0
+                            {
+                                return Err("Invalid final subtitle timing fields".into());
+                            }
+                            eprintln!("Timing: {fields}");
                             eprintln!(
                                 "Final subtitle: {} characters",
                                 subtitle.text.chars().count()
@@ -605,6 +583,9 @@ mod tests {
                                 chinese = true;
                                 break;
                             }
+                        }
+                        Event::Subtitle(subtitle, _) if subtitle.stage != "clear" => {
+                            return Err(format!("Unexpected subtitle stage: {}", subtitle.stage));
                         }
                         Event::Running(backend, warning) => {
                             if backend != expected_backend {

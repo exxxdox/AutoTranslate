@@ -3,33 +3,24 @@ import test from 'node:test'
 import { getLocale, nextSubtitle, type Subtitle } from '../src/presentation.ts'
 import { defaults } from '../src/desktop.ts'
 
-const preview = { session: 2, segment: 5, stage: 'preview', text: '我会去。' } satisfies Subtitle
-const final = { ...preview, stage: 'final', text: '我不会去。' } satisfies Subtitle
+const final = { session: 2, segment: 5, stage: 'final', text: '我不会去。' } satisfies Subtitle
 
-test('a final subtitle replaces its preview once', () => {
-  assert.equal(nextSubtitle(preview, final), final)
-  assert.equal(nextSubtitle(final, preview), final)
+test('a provisional event from an older runtime is ignored even for a new segment', () => {
+  const draft = { ...final, segment: 6, stage: 'preview', text: '我会去。' } as unknown as Subtitle
+  assert.equal(nextSubtitle(final, draft), final)
 })
 
 test('an earlier session or segment cannot restore a stale subtitle', () => {
   const clear = { session: 3, segment: 0, stage: 'clear', text: '' } satisfies Subtitle
   assert.equal(nextSubtitle(clear, final), clear)
-  assert.equal(nextSubtitle(final, { ...preview, segment: 4 }), final)
-  assert.equal(nextSubtitle(clear, { ...preview, session: 3, segment: 1 }).text, '我会去。')
+  assert.equal(nextSubtitle(final, { ...final, segment: 4 }), final)
+  assert.equal(nextSubtitle(clear, { ...final, session: 3, segment: 1 }).text, final.text)
 })
 
 test('a clear event ends the subtitle and rejects a duplicate result', () => {
   const clear = { ...final, stage: 'clear', text: '' } satisfies Subtitle
   assert.equal(nextSubtitle(final, clear), clear)
   assert.equal(nextSubtitle(clear, final), clear)
-})
-
-test('a final result may still arrive after its earlier preview clears', () => {
-  const clear = { ...preview, stage: 'clear', text: '' } satisfies Subtitle
-  const blank = nextSubtitle(preview, clear)
-  assert.equal(blank.stage, 'clear')
-  assert.equal(nextSubtitle(blank, preview), blank)
-  assert.equal(nextSubtitle(blank, final), final)
 })
 
 test('the chosen settings language overrides the system language', () => {

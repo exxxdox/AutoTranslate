@@ -24,8 +24,8 @@ export async function renderOverlay(root: HTMLElement, desktop: boolean) {
     if (next === current) return
 
     current = next
-    if (next.stage !== 'clear') subtitle.textContent = next.text
-    subtitle.dataset.visible = String(next.stage !== 'clear' && next.text !== '')
+    subtitle.textContent = next.stage === 'final' ? next.text : ''
+    subtitle.dataset.visible = String(subtitle.textContent !== '')
     subtitle.setAttribute('aria-hidden', String(subtitle.dataset.visible === 'false'))
   }
 

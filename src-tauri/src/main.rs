@@ -4,6 +4,7 @@ mod asr;
 mod audio;
 mod core;
 mod pipeline;
+mod timing;
 mod translation;
 
 use asr::{Acceleration, Backend};
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Monitor, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
@@ -57,6 +58,7 @@ struct Control {
     status: Status,
     run: Option<Arc<AtomicBool>>,
     subtitle: pipeline::Subtitle,
+    timing: Option<timing::Timing>,
 }
 
 struct Application {
@@ -250,6 +252,11 @@ fn get_subtitle(state: State<'_, Application>) -> pipeline::Subtitle {
     state.control.lock().unwrap().subtitle.clone()
 }
 
+#[tauri::command]
+fn get_timing(state: State<'_, Application>) -> Option<timing::Timing> {
+    state.control.lock().unwrap().timing.clone()
+}
+
 fn update_status(
     app: &AppHandle,
     control: &mut Control,
@@ -271,7 +278,7 @@ fn update_status(
     let _ = app.emit("status", &control.status);
 }
 
-fn show_subtitle(app: &AppHandle, control: &mut Control, subtitle: pipeline::Subtitle) {
+fn show_subtitle(app: &AppHandle, control: &mut Control, subtitle: pipeline::Subtitle) -> bool {
     // The initial subtitle can arrive while the hidden WebView is still loading.
     control.subtitle = subtitle;
     let subtitle = &control.subtitle;
@@ -279,11 +286,13 @@ fn show_subtitle(app: &AppHandle, control: &mut Control, subtitle: pipeline::Sub
         if subtitle.stage != "clear" {
             let _ = overlay.show();
         }
-        let _ = app.emit_to("overlay", "subtitle", subtitle);
+        let dispatched = app.emit_to("overlay", "subtitle", subtitle).is_ok();
         if subtitle.stage == "clear" {
             let _ = overlay.hide();
         }
+        return dispatched;
     }
+    false
 }
 
 #[tauri::command]
@@ -303,6 +312,8 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
     let acceleration = control.settings.acceleration;
     let stop = Arc::new(AtomicBool::new(false));
     control.run = Some(Arc::clone(&stop));
+    control.timing = None;
+    let _ = app.emit("timing", &control.timing);
     state.session.fetch_add(1, Relaxed);
     update_status(&app, &mut control, "starting", None, None);
     drop(control);
@@ -323,8 +334,18 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
                     return;
                 }
                 match event {
-                    pipeline::Event::Subtitle(subtitle) => {
-                        show_subtitle(&app, &mut control, subtitle)
+                    pipeline::Event::Subtitle(subtitle, clock) => {
+                        if show_subtitle(&app, &mut control, subtitle)
+                            && let Some(clock) = clock
+                        {
+                            let timing = clock.dispatched(Instant::now());
+                            #[cfg(debug_assertions)]
+                            if let Ok(line) = serde_json::to_string(&timing) {
+                                eprintln!("[subtitle timing] {line}");
+                            }
+                            control.timing = Some(timing);
+                            let _ = app.emit("timing", &control.timing);
+                        }
                     }
                     pipeline::Event::Running(backend, warning) => {
                         update_status(&app, &mut control, "running", warning, Some(backend))
@@ -409,6 +430,7 @@ fn main() {
             prepare_models,
             get_status,
             get_subtitle,
+            get_timing,
             start,
             stop,
             quit
@@ -439,6 +461,7 @@ fn main() {
                     },
                     run: None,
                     subtitle: pipeline::Subtitle::clear(0, 0),
+                    timing: None,
                 }),
                 session: AtomicU64::new(0),
                 preparing_models: AtomicBool::new(false),
