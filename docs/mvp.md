@@ -18,6 +18,23 @@ NSIS 安装程序在 `src-tauri/target/release/bundle/nsis`。构建需使用上
 
 `pnpm tauri dev` 和 `pnpm tauri build` 会加载 Visual Studio x64 工具，并为 Whisper 的 Rust 绑定查找 `libclang.dll`。优先使用当前终端的 `LIBCLANG_PATH` 或现有 LLVM。没有可用的 DLL 时，通过 uv 把固定版本的构建依赖放在项目 `tmp/windows-tools`，该步骤首次可能需要网络。直接运行 `cargo test` 时，可手动把 `LIBCLANG_PATH` 指向已有 DLL 所在目录。
 
+## Whisper GPU 加速
+
+设置页的「语音识别加速」支持自动、CPU 和 GPU（Vulkan）。自动模式优先使用能初始化的 Vulkan GPU。GPU 不可用或推理报错时回退到 CPU，运行状态会显示实际后端。VAD 和 Argos 文本翻译继续使用 CPU，已有模型目录可直接复用。
+
+从源码构建 Vulkan 版需要 [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows)，并让当前终端的 `VULKAN_SDK` 指向 SDK 目录。使用安装包时只需兼容的 Vulkan 显卡驱动和运行时。
+
+```powershell
+pnpm tauri dev --features gpu-vulkan
+pnpm tauri build --features gpu-vulkan --config src-tauri/tauri.bundle.json
+```
+
+常规构建提供纯 CPU 版，可用于没有 Vulkan 运行时的电脑。GPU 真机测试使用原有音频测试环境变量，另设 `AUTOTRANSLATE_SMOKE_ACCELERATION=gpu` 并在 Cargo 测试命令添加 `--features gpu-vulkan`。该测试要求实际选中 GPU 并成功生成中文字幕，回退到 CPU 会使测试失败。
+
+在较深的 Windows 目录中编译时，Vulkan 着色器的原生工具可能超过 MSVC 的路径长度限制。可将 `CARGO_TARGET_DIR` 指向较短的绝对路径，再运行上述构建命令。
+
+RTX 3070 Ti 真机测试已从 WASAPI 回环、Vulkan 转写和 Argos 翻译生成中文字幕。该样本中单次 GPU 转写约 25–117 毫秒，此数字只计转写推理。CPU 构建也通过了同一音频链路测试。
+
 ## 准备模型
 
 安装后打开设置，选择「下载模型」。默认目录为 `~/.config/AutoTranslate`，在 Windows 上即 `%USERPROFILE%\.config\AutoTranslate`。下载完成后设置页会选中该目录。已经准备好的模型可以通过「选择文件夹」直接使用。现有设置中已选的模型目录仍可用。模型根目录应包含 `ggml-base.bin`、`ggml-silero-v6.2.0.bin` 和 `argos` 子目录。

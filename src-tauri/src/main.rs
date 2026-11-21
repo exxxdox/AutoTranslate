@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod asr;
 mod audio;
 mod core;
 mod pipeline;
 mod translation;
 
+use asr::{Acceleration, Backend};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +27,7 @@ struct Settings {
     position: u32,
     monitor: Option<String>,
     locale: Option<String>,
+    acceleration: Acceleration,
 }
 
 impl Default for Settings {
@@ -37,6 +40,7 @@ impl Default for Settings {
             position: 85,
             monitor: None,
             locale: None,
+            acceleration: Acceleration::Auto,
         }
     }
 }
@@ -45,6 +49,7 @@ impl Default for Settings {
 struct Status {
     state: &'static str,
     message: Option<&'static str>,
+    backend: Option<Backend>,
 }
 
 struct Control {
@@ -99,6 +104,7 @@ fn save_settings(
         .map_err(|_| "settings_write_failed")?;
     if control.settings.device_id != settings.device_id
         || control.settings.model_dir != settings.model_dir
+        || control.settings.acceleration != settings.acceleration
     {
         stop_run(&app, &state, &mut control);
     }
@@ -249,11 +255,19 @@ fn update_status(
     control: &mut Control,
     state: &'static str,
     message: Option<&'static str>,
+    backend: Option<Backend>,
 ) {
-    if control.status.state == state && control.status.message == message {
+    if control.status.state == state
+        && control.status.message == message
+        && control.status.backend == backend
+    {
         return;
     }
-    control.status = Status { state, message };
+    control.status = Status {
+        state,
+        message,
+        backend,
+    };
     let _ = app.emit("status", &control.status);
 }
 
@@ -286,10 +300,11 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
         .unwrap_or_else(|| state.default_model_directory.clone());
     let worker = worker_path()?;
     let device = control.settings.device_id.clone();
+    let acceleration = control.settings.acceleration;
     let stop = Arc::new(AtomicBool::new(false));
     control.run = Some(Arc::clone(&stop));
     state.session.fetch_add(1, Relaxed);
-    update_status(&app, &mut control, "starting", None);
+    update_status(&app, &mut control, "starting", None, None);
     drop(control);
     std::thread::spawn(move || {
         let state = app.state::<Application>();
@@ -298,6 +313,7 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
                 model_dir: &models,
                 worker: &worker,
                 device: device.as_deref(),
+                acceleration,
                 stop: &stop,
                 session: &state.session,
             },
@@ -310,8 +326,8 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
                     pipeline::Event::Subtitle(subtitle) => {
                         show_subtitle(&app, &mut control, subtitle)
                     }
-                    pipeline::Event::Running(warning) => {
-                        update_status(&app, &mut control, "running", warning)
+                    pipeline::Event::Running(backend, warning) => {
+                        update_status(&app, &mut control, "running", warning, Some(backend))
                     }
                 }
             },
@@ -322,9 +338,9 @@ fn start(app: AppHandle, state: State<'_, Application>) -> Result<(), &'static s
         show_subtitle(&app, &mut control, pipeline::Subtitle::clear(session, 0));
         match result {
             Err(code) if control.status.state != "idle" => {
-                update_status(&app, &mut control, "error", Some(code))
+                update_status(&app, &mut control, "error", Some(code), None)
             }
-            _ => update_status(&app, &mut control, "idle", None),
+            _ => update_status(&app, &mut control, "idle", None, None),
         }
     });
     Ok(())
@@ -336,7 +352,7 @@ fn stop_run(app: &AppHandle, state: &Application, control: &mut Control) {
         let session = state.session.fetch_add(1, Relaxed) + 1;
         show_subtitle(app, control, pipeline::Subtitle::clear(session, 0));
     }
-    update_status(app, control, "idle", None);
+    update_status(app, control, "idle", None, None);
 }
 
 #[tauri::command]
@@ -419,6 +435,7 @@ fn main() {
                     status: Status {
                         state: "idle",
                         message: None,
+                        backend: None,
                     },
                     run: None,
                     subtitle: pipeline::Subtitle::clear(0, 0),
@@ -442,6 +459,13 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_settings_load_with_automatic_acceleration() {
+        let settings: super::Settings = serde_json::from_str(r#"{"fontSize":40}"#).unwrap();
+        assert_eq!(settings.acceleration, super::Acceleration::Auto);
+        assert_eq!(settings.font_size, 40);
+    }
+
     #[test]
     fn default_model_directory_is_under_the_users_home() {
         let home = std::path::Path::new(r"C:\Users\Sample");

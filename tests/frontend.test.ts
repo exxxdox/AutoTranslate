@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { getLocale, nextSubtitle, type Subtitle } from '../src/presentation.ts'
+import { defaults } from '../src/desktop.ts'
 
 const preview = { session: 2, segment: 5, stage: 'preview', text: '我会去。' } satisfies Subtitle
 const final = { ...preview, stage: 'final', text: '我不会去。' } satisfies Subtitle
@@ -35,4 +36,8 @@ test('the chosen settings language overrides the system language', () => {
   assert.equal(getLocale('en', 'zh-TW'), 'en')
   assert.equal(getLocale(null, 'zh-CN'), 'zh-CN')
   assert.equal(getLocale(null, 'de-DE'), 'en')
+})
+
+test('recognition defaults to automatic acceleration', () => {
+  assert.equal(defaults.acceleration, 'auto')
 })

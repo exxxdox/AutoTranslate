@@ -6,6 +6,7 @@ export type Settings = {
   position: number
   monitor: string | null
   locale: string | null
+  acceleration: 'auto' | 'cpu' | 'gpu'
 }
 
 export type Option = { id: string; name: string }
@@ -13,6 +14,7 @@ export type Option = { id: string; name: string }
 export type Status = {
   state: 'idle' | 'starting' | 'running' | 'error'
   message: string | null
+  backend: 'cpu' | 'gpu' | null
 }
 
 export const defaults: Settings = {
@@ -23,6 +25,7 @@ export const defaults: Settings = {
   position: 85,
   monitor: null,
   locale: null,
+  acceleration: 'auto',
 }
 
 export function setSubtitleStyle(target: HTMLElement, { fontSize, opacity }: Settings) {

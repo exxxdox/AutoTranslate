@@ -24,6 +24,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
           <div class="min-w-0 flex-1">
             <h2 id="live-title" data-copy="live" class="mb-1"></h2>
             <p id="status" class="status text-sm" role="status"></p>
+            <p id="backend" class="muted mt-1 text-xs" hidden></p>
           </div>
           <button id="toggle" class="button primary" type="button"></button>
         </section>
@@ -44,6 +45,15 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
               <button id="browse" class="button" type="button" data-copy="browse"></button>
               <button id="download" class="button" type="button"></button>
             </div>
+          </div>
+          <div class="mt-3 grid gap-1.5">
+            <label for="acceleration" class="text-sm" data-copy="acceleration"></label>
+            <select id="acceleration" class="control w-full" aria-describedby="acceleration-help">
+              <option value="auto" data-copy="accelerationAuto"></option>
+              <option value="cpu">CPU</option>
+              <option value="gpu">GPU (Vulkan)</option>
+            </select>
+            <p id="acceleration-help" class="muted text-xs" data-copy="accelerationHelp"></p>
           </div>
         </section>
         <section class="section" aria-labelledby="appearance-title">
@@ -100,11 +110,13 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const quit = byId<HTMLButtonElement>('quit')
   const preview = byId('preview')
   const statusLine = byId('status')
+  const backendLine = byId('backend')
+  const acceleration = byId<HTMLSelectElement>('acceleration')
   const translatedNodes = root.querySelectorAll<HTMLElement>('[data-copy]')
   const fixedInputs = [language, device, fontSize, opacity, position, monitor]
 
   let settings = { ...defaults }
-  let status: Status = { state: 'idle', message: null }
+  let status: Status = { state: 'idle', message: null, backend: null }
   let devices: Option[] = []
   let monitors: Option[] = []
   let locale = getLocale(settings.locale, navigator.language)
@@ -128,13 +140,17 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     const errorText = errorCode && Object.hasOwn(copy[locale], errorCode) ? message(errorCode as CopyKey) : message('failed')
     const active = status.state === 'starting' || status.state === 'running'
     statusLine.textContent = !desktop ? message('browserOnly') : errorCode ? errorText : message(status.state)
-    statusLine.dataset.state = errorCode ? 'error' : status.state
+    const usingCpuFallback = !actionError && (errorCode === 'gpu_unavailable' || errorCode === 'gpu_fallback')
+    statusLine.dataset.state = errorCode && !usingCpuFallback ? 'error' : status.state
+    backendLine.hidden = !status.backend
+    backendLine.textContent = status.backend ? message(status.backend === 'gpu' ? 'backendGpu' : 'backendCpu') : ''
     toggle.textContent = message(active ? 'stop' : 'start')
     download.textContent = message(pending === 'download' ? 'downloading' : 'download')
     download.setAttribute('aria-busy', String(pending === 'download'))
 
     toggle.disabled = refresh.disabled = quit.disabled = !desktop || pending !== null
     browse.disabled = download.disabled = !desktop || pending !== null || active
+    acceleration.disabled = !desktop || pending !== null || active
     for (const control of fixedInputs) control.disabled = pending === 'loading'
   }
 
@@ -162,6 +178,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     language.value = settings.locale ? getLocale(settings.locale, navigator.language) : ''
     modelPath.value = settings.modelDir ?? ''
     modelPath.title = modelPath.value
+    acceleration.value = settings.acceleration
     fontSize.value = String(settings.fontSize)
     opacity.value = String(Math.round(settings.opacity * 100))
     position.value = String(settings.position)
@@ -240,6 +257,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     renderLanguage()
   })
   device.addEventListener('change', () => onChange({ deviceId: device.value || null }))
+  acceleration.addEventListener('change', () => onChange({ acceleration: acceleration.value as Settings['acceleration'] }))
   monitor.addEventListener('change', () => onChange({ monitor: monitor.value || null }))
   for (const slider of [fontSize, opacity, position]) slider.addEventListener('input', renderPreview)
   fontSize.addEventListener('change', () => onChange({ fontSize: fontSize.valueAsNumber }))

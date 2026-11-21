@@ -3,6 +3,9 @@ name = "auto-translate"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+gpu-vulkan = ["whisper-rs/vulkan"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

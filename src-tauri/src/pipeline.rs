@@ -1,3 +1,4 @@
+use crate::asr::{self, Acceleration, Backend};
 use crate::core::{AudioJob, Gate, Phase, Queue, Segmenter, stable_prefix};
 use crate::translation::{TranslationError, Translator};
 use serde::Serialize;
@@ -7,10 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
-    WhisperVadContext, WhisperVadContextParams,
-};
+use whisper_rs::{WhisperState, WhisperVadContext, WhisperVadContextParams};
 
 const TICK: Duration = Duration::from_millis(25);
 const FRAME: usize = 1600;
@@ -38,7 +36,7 @@ impl Subtitle {
 
 pub enum Event {
     Subtitle(Subtitle),
-    Running(Option<&'static str>),
+    Running(Backend, Option<&'static str>),
 }
 
 struct Job<T> {
@@ -74,6 +72,7 @@ struct Text {
 enum Output {
     Text(Job<String>),
     Warning(&'static str),
+    CpuFallback,
     Restart,
     Failed(&'static str),
 }
@@ -88,6 +87,7 @@ pub struct Inputs<'a> {
     pub model_dir: &'a Path,
     pub worker: &'a Path,
     pub device: Option<&'a str>,
+    pub acceleration: Acceleration,
     pub stop: &'a AtomicBool,
     pub session: &'a AtomicU64,
 }
@@ -99,6 +99,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         model_dir,
         worker,
         device,
+        acceleration,
         stop,
         session,
     } = inputs;
@@ -108,19 +109,9 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
     if !asr_path.is_file() || !vad_path.is_file() {
         return Err("model_missing");
     }
-    let mut parameters = WhisperContextParameters::default();
-    parameters.use_gpu(false);
-    let context =
-        WhisperContext::new_with_params(asr_path, parameters).map_err(|_| "asr_failed")?;
-    if !context.is_multilingual() {
-        return Err("asr_failed");
-    }
-    let mut state = context.create_state().map_err(|_| "asr_failed")?;
     let threads = asr_threads();
-    // Warm the short encoder context before the first automatic language pass.
-    state
-        .full(whisper_params("en", threads), &[0.0; 3200])
-        .map_err(|_| "asr_failed")?;
+    let (mut engine, mut backend, mut acceleration_warning) =
+        asr::open(&asr_path, threads, acceleration)?;
     let mut vad_params = WhisperVadContextParams::default();
     vad_params.set_n_threads(1);
     let mut vad = WhisperVadContext::new(vad_bytes, vad_params).map_err(|_| "asr_failed")?;
@@ -169,11 +160,14 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
             }
         });
         let output = output_tx.clone();
-        scope.spawn(|| {
+        let source = (asr_path.as_path(), backend);
+        let queues = (&asr_jobs, &translation_jobs);
+        scope.spawn(move || {
             recognize(
-                &mut state,
-                &asr_jobs,
-                &translation_jobs,
+                &mut engine,
+                source,
+                queues.0,
+                queues.1,
                 stop,
                 session,
                 output,
@@ -190,7 +184,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 output_tx,
             )
         });
-        emit(Event::Running(None));
+        emit(Event::Running(backend, acceleration_warning));
 
         let mut gate = Gate::new(active_session);
         let mut segmenter = Segmenter::default();
@@ -203,8 +197,14 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
             let mut reset = generation != capture_generation.load(Relaxed);
             while let Ok(output) = output_rx.try_recv() {
                 match output {
-                    Output::Warning(code) => {
-                        emit(Event::Running((!code.is_empty()).then_some(code)))
+                    Output::Warning(code) => emit(Event::Running(
+                        backend,
+                        (!code.is_empty()).then_some(code).or(acceleration_warning),
+                    )),
+                    Output::CpuFallback => {
+                        backend = Backend::Cpu;
+                        acceleration_warning = Some("gpu_fallback");
+                        emit(Event::Running(backend, acceleration_warning));
                     }
                     Output::Restart => reset = true,
                     Output::Failed(code) => {
@@ -319,6 +319,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
 
 fn recognize(
     state: &mut WhisperState,
+    (asr_path, mut backend): (&Path, Backend),
     jobs: &Mutex<Queue<Job<Vec<f32>>>>,
     translation: &Mutex<Queue<Job<Text>>>,
     stop: &AtomicBool,
@@ -343,10 +344,25 @@ fn recognize(
         }
         #[cfg(test)]
         let decode_start = Instant::now();
-        if state
-            .full(whisper_params("auto", threads), &job.data)
-            .is_err()
-        {
+        let mut decoded = state.full(asr::params_for("auto", threads), &job.data);
+        if decoded.is_err() && backend == Backend::Gpu && !stop.load(Relaxed) {
+            match asr::open(asr_path, threads, Acceleration::Cpu) {
+                Ok((cpu, _, _)) => {
+                    *state = cpu;
+                    backend = Backend::Cpu;
+                    previous = None;
+                    let _ = output.send(Output::CpuFallback);
+                    if job.live(session) {
+                        decoded = state.full(asr::params_for("auto", threads), &job.data);
+                    }
+                }
+                Err(code) => {
+                    let _ = output.send(Output::Failed(code));
+                    break;
+                }
+            }
+        }
+        if decoded.is_err() {
             let _ = output.send(Output::Warning("asr_failed"));
             continue;
         }
@@ -403,22 +419,6 @@ fn recognize(
 
 fn asr_threads() -> usize {
     thread::available_parallelism().map_or(2, |available| available.get().clamp(1, 4))
-}
-
-fn whisper_params(language: &str, threads: usize) -> FullParams<'_, '_> {
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    params.set_language(Some(language)); // detect_language is detection-only in whisper.cpp.
-    params.set_n_threads(threads as i32);
-    params.set_no_context(true);
-    params.set_no_timestamps(true);
-    // A six-second segment fits in 300 encoder frames. Allow for padding
-    // without running a full 30-second encoder window for every preview.
-    params.set_audio_ctx(320);
-    params.set_print_progress(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-    params.set_print_special(false);
-    params
 }
 
 fn translate(
@@ -548,6 +548,17 @@ mod tests {
         let model_dir = std::env::var_os("AUTOTRANSLATE_SMOKE_MODELS").expect("model directory");
         let worker = std::env::var_os("AUTOTRANSLATE_SMOKE_WORKER").expect("worker executable");
         let fixture = std::env::var_os("AUTOTRANSLATE_SMOKE_WAV").expect("JFK WAV fixture");
+        let require_gpu = std::env::var("AUTOTRANSLATE_SMOKE_ACCELERATION").as_deref() == Ok("gpu");
+        let acceleration = if require_gpu {
+            Acceleration::Gpu
+        } else {
+            Acceleration::Cpu
+        };
+        let expected_backend = if require_gpu {
+            Backend::Gpu
+        } else {
+            Backend::Cpu
+        };
         let stop = AtomicBool::new(false);
         let session = AtomicU64::new(1);
         let (sender, receiver) = mpsc::channel();
@@ -558,6 +569,7 @@ mod tests {
                         model_dir: Path::new(&model_dir),
                         worker: Path::new(&worker),
                         device: None,
+                        acceleration,
                         stop: &stop,
                         session: &session,
                     },
@@ -567,11 +579,14 @@ mod tests {
                 )
             });
             let verification = (|| -> Result<(), String> {
-                if !matches!(
-                    receiver.recv_timeout(Duration::from_secs(30)),
-                    Ok(Event::Running(None))
-                ) {
-                    return Err("Models or translator did not initialize".into());
+                match receiver.recv_timeout(Duration::from_secs(30)) {
+                    Ok(Event::Running(backend, None)) if backend == expected_backend => {}
+                    Ok(Event::Running(backend, warning)) => {
+                        return Err(format!(
+                            "Expected {expected_backend:?}, got {backend:?}: {warning:?}"
+                        ));
+                    }
+                    _ => return Err("Models or translator did not initialize".into()),
                 }
                 thread::sleep(Duration::from_millis(500));
                 let played = scope.spawn(|| play_fixture(Path::new(&fixture)));
@@ -591,7 +606,14 @@ mod tests {
                                 break;
                             }
                         }
-                        Event::Running(Some(warning)) => eprintln!("Pipeline status: {warning}"),
+                        Event::Running(backend, warning) => {
+                            if backend != expected_backend {
+                                return Err("ASR changed to an unexpected backend".into());
+                            }
+                            if let Some(warning) = warning {
+                                eprintln!("Pipeline status: {warning}");
+                            }
+                        }
                         _ => {}
                     }
                 }
