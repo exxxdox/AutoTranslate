@@ -11,8 +11,8 @@ const timingFields = ['speechMs', 'segmentationMs', 'asrQueueMs', 'asrMs',
 export async function renderSettings(root: HTMLElement, desktop: boolean) {
   document.body.dataset.view = 'settings'
   root.innerHTML = `
-    <div class="mx-auto w-full max-w-[60rem] px-4 pb-5 sm:px-6">
-      <header class="settings-header flex flex-wrap items-center justify-between gap-x-4 gap-y-3 py-3">
+    <div class="mx-auto w-full max-w-[72rem] px-3 pb-2.5 sm:px-4">
+      <header class="settings-header flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2">
         <div class="flex items-center gap-3">
           <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
           <h1 class="text-xl font-semibold tracking-tight">AutoTranslate</h1>
@@ -26,95 +26,97 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
           </select>
         </div>
       </header>
-      <main class="grid gap-3 pt-3">
+      <main class="grid gap-2.5 pt-2.5">
         <section class="section live-section" aria-labelledby="live-title">
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <div class="min-w-0 flex-[1_1_12rem]">
-              <h2 id="live-title" data-copy="live"></h2>
-              <p id="status" class="status mt-1 text-sm" role="status"></p>
-              <p id="backend" class="muted mt-1 text-xs" hidden></p>
-            </div>
-            <button id="toggle" class="button primary" type="button"></button>
+          <div class="live-status min-w-0">
+            <h2 id="live-title" data-copy="live"></h2>
+            <p id="status" class="status text-xs" role="status"></p>
+            <p id="backend" class="muted text-xs" hidden></p>
           </div>
-          <dl class="mt-2.5 grid grid-cols-3 gap-3 border-t border-[var(--line)] pt-2.5 text-xs sm:grid-cols-[2fr_repeat(3,1fr)]">
+          <dl class="live-metrics grid grid-cols-3 gap-2 text-xs sm:grid-cols-[1.65fr_repeat(3,1fr)]">
             <div class="col-span-3 min-w-0 sm:col-span-1">
               <dt class="muted" data-copy="detectedLanguage"></dt>
-              <dd id="detected-language" class="mt-1 wrap-anywhere font-medium"></dd>
+              <dd id="detected-language" class="wrap-anywhere font-medium"></dd>
             </div>
             <div>
               <dt class="muted" data-copy="memory"></dt>
-              <dd id="usage-memory" class="mt-1 font-medium tabular-nums"></dd>
+              <dd id="usage-memory" class="font-medium tabular-nums"></dd>
             </div>
             <div>
               <dt class="muted" data-copy="vram"></dt>
-              <dd id="usage-vram" class="mt-1 font-medium tabular-nums"></dd>
+              <dd id="usage-vram" class="font-medium tabular-nums"></dd>
             </div>
             <div>
               <dt class="muted" data-copy="cpu"></dt>
-              <dd id="usage-cpu" class="mt-1 font-medium tabular-nums"></dd>
+              <dd id="usage-cpu" class="font-medium tabular-nums"></dd>
             </div>
           </dl>
-          <!-- The full language list can wrap across several lines when the engine is ready. -->
-          <details class="muted mt-2 text-xs">
-            <summary class="w-fit cursor-pointer" data-copy="supportedLanguages"></summary>
-            <p id="supported-languages" class="mt-1 leading-relaxed"></p>
-          </details>
+          <div class="live-actions grid justify-items-start gap-1.5">
+            <button id="toggle" class="button primary" type="button"></button>
+            <!-- Keep the language list from pushing the settings below the viewport. -->
+            <details class="language-disclosure muted text-xs">
+              <summary class="w-fit cursor-pointer" data-copy="supportedLanguages"></summary>
+              <p id="supported-languages" class="leading-relaxed"></p>
+            </details>
+          </div>
         </section>
         <div class="settings-columns">
-          <div class="settings-column">
-            <section class="section" aria-labelledby="device-title">
-              <h2 id="device-title" data-copy="audio" class="mb-3"></h2>
-              <div class="flex flex-wrap items-center gap-2">
-                <select id="device" aria-labelledby="device-title" class="control min-w-0 flex-1"></select>
-                <button id="refresh" class="button" type="button" data-copy="refresh"></button>
-              </div>
-            </section>
-            <section class="section" aria-labelledby="model-title">
-              <h2 id="model-title" data-copy="models" class="mb-2.5"></h2>
-              <div class="grid gap-1.5">
+          <section class="section" aria-labelledby="model-title">
+            <h2 id="model-title" data-copy="models" class="mb-2.5"></h2>
+            <div class="model-controls grid gap-x-2.5 gap-y-1">
+              <div class="grid content-start gap-1">
                 <label for="asr-model" class="text-sm" data-copy="asrModel"></label>
                 <select id="asr-model" class="control w-full" aria-describedby="asr-model-help">
                   <option value="low" data-copy="asrModelLow"></option>
                   <option value="medium" data-copy="asrModelMedium"></option>
                   <option value="high" data-copy="asrModelHigh"></option>
                 </select>
-                <p id="asr-model-help" class="muted text-xs" data-copy="asrModelHelp"></p>
               </div>
-              <div class="mt-2.5 grid gap-1.5">
+              <div class="grid content-start gap-1">
                 <label for="acceleration" class="text-sm" data-copy="acceleration"></label>
                 <select id="acceleration" class="control w-full" aria-describedby="acceleration-help">
                   <option value="auto" data-copy="accelerationAuto"></option>
                   <option value="cpu">CPU</option>
                   <option value="gpu">GPU (Vulkan)</option>
                 </select>
-                <p id="acceleration-help" class="muted text-xs" data-copy="accelerationHelp"></p>
               </div>
-              <div class="mt-2.5 grid gap-1.5 border-t border-[var(--line)] pt-2.5">
-                <p id="model-path" class="muted wrap-anywhere font-mono text-xs empty:hidden"></p>
-                ${modelGroups.map(group => `
-                  <div class="grid gap-1.5 border-b border-[var(--line)] py-2 last:border-b-0">
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                      <div class="min-w-0">
-                        <h3 id="${group}-label" class="text-sm font-medium" data-copy="${group}"></h3>
-                        <p id="${group}-status" class="muted text-xs" role="status"></p>
-                      </div>
-                      <button id="${group}-download" class="button" type="button"
-                        aria-describedby="${group}-label ${group}-status"></button>
+              <div class="model-help muted text-xs">
+                <p id="asr-model-help" data-copy="asrModelHelp"></p>
+                <p id="acceleration-help" data-copy="accelerationHelp"></p>
+              </div>
+            </div>
+            <div class="model-grid mt-2.5 grid gap-2">
+              ${modelGroups.map(group => `
+                <div class="model-tile grid min-w-0 gap-1">
+                  <h3 id="${group}-label" class="text-sm font-medium" data-copy="${group}"></h3>
+                  <div class="flex items-center justify-between gap-1.5">
+                    <div class="min-w-0">
+                      <p id="${group}-status" class="model-state muted text-xs" role="status"></p>
+                      <p id="${group}-file" class="muted truncate text-xs tabular-nums" hidden></p>
                     </div>
-                    <progress id="${group}-progress" max="100" class="h-1.5 w-full accent-[var(--accent)]"
-                      aria-labelledby="${group}-label" hidden></progress>
-                    <p id="${group}-file" class="muted wrap-anywhere text-xs tabular-nums" hidden></p>
-                  </div>`).join('')}
+                    <button id="${group}-download" class="button model-action" type="button"
+                      aria-describedby="${group}-label ${group}-status"></button>
+                  </div>
+                  <progress id="${group}-progress" max="100" class="h-1.5 w-full accent-[var(--accent)]"
+                    aria-labelledby="${group}-label" hidden></progress>
+                </div>`).join('')}
+            </div>
+            <p id="model-path" class="muted mt-2 truncate font-mono text-xs empty:hidden"></p>
+          </section>
+          <div class="settings-column">
+            <section class="section audio-section" aria-labelledby="device-title">
+              <h2 id="device-title" data-copy="audio"></h2>
+              <div class="flex min-w-0 items-center gap-2">
+                <select id="device" aria-labelledby="device-title" class="control min-w-0 flex-1"></select>
+                <button id="refresh" class="button" type="button" data-copy="refresh"></button>
               </div>
             </section>
-          </div>
-          <div class="settings-column">
-            <section class="section" aria-labelledby="appearance-title">
-              <h2 id="appearance-title" data-copy="appearance" class="mb-3"></h2>
-              <div id="preview" class="preview mb-3" lang="zh-CN">
+            <section class="section appearance-section" aria-labelledby="appearance-title">
+              <h2 id="appearance-title" data-copy="appearance" class="mb-2"></h2>
+              <div id="preview" class="preview mb-2" lang="zh-CN">
                 <p class="subtitle-surface">字幕</p>
               </div>
-              <div class="grid grid-cols-2 gap-x-3 gap-y-2.5">
+              <div class="appearance-controls grid grid-cols-2 gap-x-3 gap-y-1.5">
                 <div class="appearance-option">
                   <label for="font-size" data-copy="size"></label>
                   <div class="range-row">
@@ -142,18 +144,18 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
                 </div>
               </div>
             </section>
-            <section class="section" aria-labelledby="timing-title">
-              <h2 id="timing-title" data-copy="timing"></h2>
-              <p id="timing-empty" class="muted mt-2 text-xs leading-relaxed" data-copy="timingEmpty"></p>
-              <dl id="timing" class="mt-3 grid grid-cols-2 gap-2 text-xs" hidden>
-                ${timingFields.map(key => `<div>
-                  <dt class="muted" data-copy="${key}"></dt>
-                  <dd class="font-medium tabular-nums" data-timing="${key}"></dd>
-                </div>`).join('')}
-              </dl>
-            </section>
           </div>
         </div>
+        <section class="section timing-section" aria-labelledby="timing-title">
+          <h2 id="timing-title" data-copy="timing"></h2>
+          <p id="timing-empty" class="muted text-xs leading-relaxed" data-copy="timingEmpty"></p>
+          <dl id="timing" class="grid grid-cols-2 gap-1.5 text-xs sm:grid-cols-8" hidden>
+            ${timingFields.map(key => `<div>
+              <dt class="muted" data-copy="${key}"></dt>
+              <dd class="font-medium tabular-nums" data-timing="${key}"></dd>
+            </div>`).join('')}
+          </dl>
+        </section>
       </main>
     </div>`
 
@@ -242,6 +244,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
       const downloading = pending === group
       const failed = modelFailures.has(group)
       const key = modelDownloadState(model, downloading, failed)
+      state.dataset.state = key
       const checking = !model && (pending === 'loading' || pending === 'modelSelection')
       const partial = model && !model.ready && model.installed > 0
       state.textContent = message(checking ? 'modelChecking' : key) +
@@ -257,7 +260,10 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
       if (percent === null) progress.removeAttribute('value')
       else progress.value = percent
       file.hidden = !current
-      file.textContent = current ? `${current.file}${percent === null ? '' : ` · ${percent}%`}` : ''
+      state.classList.toggle('sr-only', current !== null)
+      // Show the percentage before the filename so it stays visible on narrow tiles.
+      file.textContent = current ? `${percent === null ? '' : `${percent}% · `}${current.file}` : ''
+      file.title = file.textContent
     }
   }
 

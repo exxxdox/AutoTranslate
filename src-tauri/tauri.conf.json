@@ -10,7 +10,7 @@
   },
   "app": {
     "windows": [
-      { "label": "settings", "title": "AutoTranslate", "width": 760, "height": 680, "minWidth": 420, "minHeight": 480, "center": true },
+      { "label": "settings", "title": "AutoTranslate", "width": 940, "height": 680, "minWidth": 760, "minHeight": 680, "center": true },
       { "label": "overlay", "title": "AutoTranslate", "visible": false, "focus": false, "focusable": false, "decorations": false, "transparent": true, "alwaysOnTop": true, "skipTaskbar": true, "resizable": false, "shadow": false, "maximizable": false, "minimizable": false }
     ],
     "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:" }
