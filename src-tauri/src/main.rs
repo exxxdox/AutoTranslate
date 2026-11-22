@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -87,6 +88,8 @@ struct Application {
     session: AtomicU64,
     preparing_models: AtomicBool,
     tray: Mutex<Option<TrayMenu>>,
+    // Resize events go through one coalescing writer thread, not a disk write per event.
+    window_size: mpsc::Sender<[f64; 2]>,
 }
 
 struct TrayMenu {
@@ -707,6 +710,28 @@ fn default_model_directory(home: &Path) -> PathBuf {
     home.join(".config").join("AutoTranslate")
 }
 
+const WINDOW_SIZE_FILE: &str = "window.json";
+const MIN_WINDOW_WIDTH: f64 = 760.0;
+const MIN_WINDOW_HEIGHT: f64 = 680.0;
+
+fn config_directory(home: &Path) -> PathBuf {
+    // Keep settings next to the models under the user's home, not in roaming AppData.
+    home.join(".config").join("auto-translate")
+}
+
+fn parse_window_size(bytes: &[u8]) -> Option<(f64, f64)> {
+    let [width, height] = serde_json::from_slice::<[f64; 2]>(bytes).ok()?;
+    let valid = width.is_finite()
+        && height.is_finite()
+        && (MIN_WINDOW_WIDTH..=10_000.0).contains(&width)
+        && (MIN_WINDOW_HEIGHT..=10_000.0).contains(&height);
+    valid.then_some((width, height))
+}
+
+fn read_window_size(directory: &Path) -> Option<(f64, f64)> {
+    parse_window_size(&fs::read(directory.join(WINDOW_SIZE_FILE)).ok()?)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -734,15 +759,36 @@ fn main() {
             stop
         ])
         .setup(|app| {
-            let directory = app.path().app_data_dir()?;
+            let directory = config_directory(&app.path().home_dir()?);
             #[cfg(debug_assertions)]
             let directory = std::env::var_os("AUTOTRANSLATE_TEST_DATA")
                 .map(PathBuf::from)
                 .unwrap_or(directory);
+            let _ = fs::create_dir_all(&directory);
             let settings: Settings = fs::read(directory.join("settings.json"))
                 .ok()
                 .and_then(|data| serde_json::from_slice(&data).ok())
                 .unwrap_or_default();
+            let (window_size, window_size_events) = mpsc::channel::<[f64; 2]>();
+            let size_directory = directory.clone();
+            std::thread::spawn(move || {
+                while let Ok(mut size) = window_size_events.recv() {
+                    // Wait for the drag to pause so one resize writes one file.
+                    while let Ok(next) = window_size_events.recv_timeout(Duration::from_millis(300))
+                    {
+                        size = next;
+                    }
+                    if let Ok(bytes) = serde_json::to_vec(&size) {
+                        let _ = fs::write(size_directory.join(WINDOW_SIZE_FILE), bytes);
+                    }
+                }
+            });
+            if let Some((width, height)) = read_window_size(&directory)
+                && let Some(window) = app.get_webview_window("settings")
+            {
+                window.set_size(tauri::LogicalSize::new(width, height))?;
+                window.center()?;
+            }
             if let Some(overlay) = app.get_webview_window("overlay") {
                 overlay.set_ignore_cursor_events(true)?;
                 place_overlay(app.handle(), settings.monitor.as_deref());
@@ -760,6 +806,7 @@ fn main() {
                 session: AtomicU64::new(0),
                 preparing_models: AtomicBool::new(false),
                 tray: Mutex::new(None),
+                window_size,
             });
             let text = tray_text(
                 app.state::<Application>()
@@ -804,11 +851,29 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "settings"
-                && let WindowEvent::CloseRequested { api, .. } = event
-            {
-                api.prevent_close();
-                let _ = window.hide();
+            if window.label() != "settings" {
+                return;
+            }
+            let size = match event {
+                WindowEvent::Resized(size) => {
+                    Some((*size).to_logical::<f64>(window.scale_factor().unwrap_or(1.0)))
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let size = window.inner_size().ok();
+                    let _ = window.hide();
+                    // Flush the final drag result instead of waiting for another resize event.
+                    size.map(|size| size.to_logical::<f64>(window.scale_factor().unwrap_or(1.0)))
+                }
+                _ => None,
+            };
+            let Some(size) = size else { return };
+            // A maximized window reports the screen size, not the size the user dragged to.
+            if window.is_maximized().unwrap_or(false) {
+                return;
+            }
+            if let Some(state) = window.app_handle().try_state::<Application>() {
+                let _ = state.window_size.send([size.width, size.height]);
             }
         })
         .run(tauri::generate_context!())
@@ -942,5 +1007,23 @@ mod tests {
             super::default_model_directory(home),
             home.join(r".config\AutoTranslate")
         );
+    }
+
+    #[test]
+    fn settings_directory_is_under_the_users_config() {
+        let home = std::path::Path::new(r"C:\Users\Sample");
+        assert_eq!(
+            super::config_directory(home),
+            home.join(r".config\auto-translate")
+        );
+    }
+
+    #[test]
+    fn only_plausible_window_sizes_are_restored() {
+        use super::parse_window_size;
+        assert_eq!(parse_window_size(b"[1100.0, 820.0]"), Some((1100.0, 820.0)));
+        assert_eq!(parse_window_size(b"[500.0, 400.0]"), None);
+        assert_eq!(parse_window_size(b"[1200.0, 20000.0]"), None);
+        assert_eq!(parse_window_size(b"not json"), None);
     }
 }
