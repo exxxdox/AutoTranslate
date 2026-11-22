@@ -4,6 +4,7 @@ mod asr;
 mod audio;
 mod core;
 mod pipeline;
+mod smart_turn;
 mod timing;
 mod translation;
 mod usage;
@@ -440,7 +441,7 @@ async fn prepare_models(app: AppHandle, group: String) -> Result<String, &'stati
             && matches!(
                 (control.status.message, group.as_str()),
                 (Some("asr_model_missing"), "recognition")
-                    | (Some("vad_model_missing"), "vad")
+                    | (Some("vad_model_missing" | "smart_turn_unavailable"), "vad")
                     | (Some("qwen_runtime_missing"), "runtime" | "gpuRuntime")
                     | (Some("model_missing"), "runtime" | "liveTranslation" | "finalTranslation")
             )

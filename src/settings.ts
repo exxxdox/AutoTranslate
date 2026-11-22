@@ -226,8 +226,9 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     const errorText = errorCode && Object.hasOwn(copy[locale], errorCode) ? message(errorCode as CopyKey) : message('failed')
     const active = status.state === 'starting' || status.state === 'running'
     statusLine.textContent = !desktop ? message('browserOnly') : errorCode ? errorText : message(status.state)
-    const usingCpuFallback = !actionError && (errorCode === 'gpu_unavailable' || errorCode === 'gpu_fallback')
-    statusLine.dataset.state = errorCode && !usingCpuFallback ? 'error' : status.state
+    const degraded = !actionError && (
+      errorCode === 'gpu_unavailable' || errorCode === 'gpu_fallback' || errorCode === 'smart_turn_unavailable')
+    statusLine.dataset.state = errorCode && !degraded ? 'error' : status.state
     backendLine.hidden = !status.backend
     backendLine.textContent = status.backend ? message(status.backend === 'gpu' ? 'backendGpu' : 'backendCpu') : ''
     const speechLanguages = formatSpeechLanguages(locale, status.detectedLanguage, status.supportedLanguages ?? [])

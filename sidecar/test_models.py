@@ -15,7 +15,7 @@ class ModelInstallTest(unittest.TestCase):
         manifest = json.loads(MANIFEST.read_text(encoding='utf-8'))
         before = {item['id']: item for item in model_status(self.destination, 'high', manifest)}
         self.assertEqual({key: item['total'] for key, item in before.items()}, {
-            'recognition': 2, 'vad': 1, 'runtime': 1, 'gpuRuntime': 1,
+            'recognition': 2, 'vad': 2, 'runtime': 1, 'gpuRuntime': 1,
             'liveTranslation': 12, 'finalTranslation': 1,
         })
         self.assertTrue(all(not item['ready'] for item in before.values()))

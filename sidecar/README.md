@@ -12,9 +12,12 @@
 
 识别模式通过 `--qwen-asr <模型根目录>` 启动，使用与应用相同的档位和加速设置。工作进程启动已校验的本地 llama.cpp CPU 或 Vulkan 运行时，经回环接口接收生成 token，再将识别到的语言和迄今完整的转写作为 JSON Lines 返回给 Rust。旧 Whisper 文件不会被自动删除。
 
+切段门控通过 `--smart-turn <模型根目录>` 启动。工作进程校验 `smart-turn-v3.2-cpu.onnx`，用 ONNX Runtime CPU 计算“这句话是否说完”的概率；Rust 在静音门限处询问一次，低于 0.5 时最多再等六个 96 ms 帧。模型缺失或推理失败时回退现有固定静音门限。
+
 ## 模型来源与署名
 
 - Qwen3-ASR 的 GGUF 权重由 ggml-org 转换。模型采用 Apache 2.0 许可。Silero VAD 权重来自 whisper.cpp 项目。 [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) · [GGUF 权重](https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF)
+- Smart Turn v3.2 CPU 权重来自 Pipecat，采用 BSD 2-Clause 许可。`whisper_features.py` 改编自 Hugging Face Transformers 的 Whisper 特征提取（Apache 2.0），保留原始版权头。 [Smart Turn](https://huggingface.co/pipecat-ai/smart-turn-v3)
 - Hy-MT2-1.8B-Q4_K_M 的 GGUF 权重由腾讯提供，采用 Apache 2.0 许可。 [Hy-MT2 GGUF 权重](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF)
 - Argos 英译中包的说明文件注明其来源为 OPUS-MT，原模型使用 CC BY 4.0 许可，作者为 Jörg Tiedemann 和 Santhosh Thottingal。
 - Argos 日译英和韩译英包的说明文件列出 OPUS、Wiktionary、Stanza 及训练数据署名。安装保留各包内的说明文件，商业分发前须逐项核对相关许可。

@@ -1,5 +1,6 @@
 use crate::asr::{Acceleration, Asr, AsrModel, Backend, Recognition};
 use crate::core::{self, AudioJob, Gate, Queue, Segmenter, SpeechGate, samples_to_ms};
+use crate::smart_turn::SmartTurn;
 use crate::timing::SegmentClock;
 use crate::translation::{TranslationError, Translator};
 use serde::Serialize;
@@ -19,6 +20,9 @@ const FRAME: usize = VAD_WINDOWS_PER_FRAME * VAD_WINDOW;
 const VAD_CONTEXT_FRAMES: usize = 4;
 const VAD_THREADS: i32 = 1;
 const QUEUE_CAPACITY: usize = 16;
+// Smart Turn can block the audio loop for a few frames; keep enough capture packets buffered.
+const PACKET_CAPACITY: usize = 64;
+const TURN_THRESHOLD: f32 = 0.5;
 const TRACE_INTERVAL: Duration = Duration::from_millis(200);
 const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
 /// Subtitle languages with bundled translation support. Keep in sync with the Argos worker.
@@ -363,9 +367,14 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
     let mut vad = WhisperVadContext::new(vad_bytes, vad_params).map_err(|_| "asr_failed")?;
     let translator =
         Translator::start(worker, model_dir, acceleration, stop).map_err(translation_status)?;
+    // Smart Turn is an optional quality gate; a missing model falls back to the pause threshold.
+    let mut smart_turn = SmartTurn::start(worker, model_dir, stop).ok();
+    let mut turn_warning = smart_turn.is_none().then_some("smart_turn_unavailable");
 
-    let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(32);
+    let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(PACKET_CAPACITY);
     let (output_tx, output_rx) = mpsc::channel::<Output>();
+    // The translate thread owns output_tx; the main loop keeps its own sender for fallback status.
+    let loop_output = output_tx.clone();
     let asr_jobs = Mutex::new(Queue::<Job<AudioJob>>::new(QUEUE_CAPACITY));
     let translation_jobs = Mutex::new(Queue::<Job<Text>>::new(QUEUE_CAPACITY));
     let capture_generation = AtomicU64::new(0);
@@ -420,7 +429,10 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 output_tx,
             )
         });
-        emit(Event::Running(backend, acceleration_warning));
+        emit(Event::Running(
+            backend,
+            acceleration_warning.or(turn_warning),
+        ));
 
         let mut gate = Gate::new(active_session);
         let mut segmenter = Segmenter::default();
@@ -448,7 +460,10 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     }
                     Output::Warning(code) => emit(Event::Running(
                         backend,
-                        (!code.is_empty()).then_some(code).or(acceleration_warning),
+                        (!code.is_empty())
+                            .then_some(code)
+                            .or(acceleration_warning)
+                            .or(turn_warning),
                     )),
                     Output::CpuFallback => {
                         backend = Backend::Cpu;
@@ -560,7 +575,25 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 }
                 let probabilities = vad.probabilities();
                 let speech = speech_gate.update(frame, probabilities);
-                let final_audio = segmenter.push(frame, speech, packet.timestamp);
+                let mut turn_failed = false;
+                let final_audio = match smart_turn.as_mut() {
+                    Some(turn) => segmenter.push_gated(frame, speech, packet.timestamp, |audio| {
+                        match turn.probability(audio, stop) {
+                            Ok(probability) => probability >= TURN_THRESHOLD,
+                            Err(_) => {
+                                turn_failed = true;
+                                true
+                            }
+                        }
+                    }),
+                    None => segmenter.push(frame, speech, packet.timestamp),
+                };
+                if turn_failed {
+                    // A dead worker must not add a 500 ms stall to every pause.
+                    smart_turn = None;
+                    turn_warning = Some("smart_turn_unavailable");
+                    let _ = loop_output.send(Output::Warning("smart_turn_unavailable"));
+                }
                 let now = Instant::now();
                 if last_audio_trace.is_none_or(|last| now.duration_since(last) >= TRACE_INTERVAL) {
                     last_audio_trace = Some(now);

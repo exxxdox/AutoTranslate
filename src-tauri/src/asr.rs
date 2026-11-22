@@ -152,7 +152,8 @@ impl Asr {
         let audio = STANDARD.encode(pcm_wav(samples));
         let input = self.input.as_mut().ok_or("asr_failed")?;
         writeln!(input, "{}", json!({"id": id, "audio": audio})).map_err(|_| "asr_failed")?;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // Must stay above the sidecar's 30 s HTTP timeout for a 15 s audio window.
+        let deadline = Instant::now() + Duration::from_secs(35);
         loop {
             let reply = self.receive(id, stop, deadline)?;
             let result = Recognition {

@@ -136,26 +136,35 @@ if __name__ == '__main__':
     parser.add_argument('--model-group', choices=MODEL_GROUPS)
     parser.add_argument('--from-directory', metavar='MODEL_ARCHIVES', type=Path)
     parser.add_argument('--qwen-asr', metavar='MODEL_ROOT', type=Path)
+    parser.add_argument('--smart-turn', metavar='MODEL_ROOT', type=Path)
     parser.add_argument('--asr-model', choices=('low', 'medium', 'high'))
     parser.add_argument('--acceleration', choices=('auto', 'cpu', 'gpu'))
     args = parser.parse_args()
-    if args.model_status and not (args.packages_dir or args.prepare_models or args.qwen_asr or args.from_directory
-                                  or args.acceleration or args.model_group):
+    if args.model_status and not (args.packages_dir or args.prepare_models or args.qwen_asr or args.smart_turn
+                                  or args.from_directory or args.acceleration or args.model_group):
         print(json.dumps(model_status(args.model_status, args.asr_model or 'low')))
-    elif args.prepare_models and not (args.packages_dir or args.qwen_asr or args.acceleration or args.model_status):
+    elif args.prepare_models and not (args.packages_dir or args.qwen_asr or args.smart_turn
+                                      or args.acceleration or args.model_status):
         try:
             install_models(args.prepare_models, args.from_directory, asr_model=args.asr_model, group=args.model_group)
         except (OSError, ValueError, HTTPException) as error:
             sys.exit(str(error))
-    elif args.qwen_asr and not (args.packages_dir or args.prepare_models or args.from_directory
+    elif args.qwen_asr and not (args.packages_dir or args.prepare_models or args.smart_turn or args.from_directory
                                 or args.model_status or args.model_group):
         from qwen_asr import run_worker
 
         sys.stdin.reconfigure(encoding='utf-8')
         sys.stdout.reconfigure(encoding='utf-8', newline='\n')
         run_worker(args.qwen_asr, args.asr_model or 'low', args.acceleration or 'auto', sys.stdin, sys.stdout)
-    elif args.packages_dir and not (args.prepare_models or args.qwen_asr or args.from_directory
+    elif args.smart_turn and not (args.packages_dir or args.prepare_models or args.qwen_asr or args.from_directory
+                                  or args.asr_model or args.model_status or args.model_group or args.acceleration):
+        from smart_turn import run_worker as run_smart_turn
+
+        sys.stdin.reconfigure(encoding='utf-8')
+        sys.stdout.reconfigure(encoding='utf-8', newline='\n')
+        run_smart_turn(args.smart_turn, sys.stdin, sys.stdout)
+    elif args.packages_dir and not (args.prepare_models or args.qwen_asr or args.smart_turn or args.from_directory
                                     or args.asr_model or args.model_status or args.model_group):
         main(args.packages_dir, args.acceleration or 'auto')
     else:
-        parser.error('Provide the local Argos packages directory, --prepare-models, or --qwen-asr')
+        parser.error('Provide the local Argos packages directory, --prepare-models, --qwen-asr, or --smart-turn')
