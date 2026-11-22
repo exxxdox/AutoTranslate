@@ -1,0 +1,68 @@
+export type PipelineConfig = {
+  sampleRate: number
+  channels: number
+  vadWindowSamples: number
+  vadWindowsPerFrame: number
+  vadContextFrames: number
+  vadThreads: number
+  startProbability: number
+  keepProbability: number
+  silentRms: number
+  startFrames: number
+  releaseFrames: number
+  preRollMs: number
+  endSilenceMs: number
+  japaneseEndSilenceMs: number
+  trailingPadMs: number
+  minSpeechMs: number
+  previewIntervalMs: number
+  longPhraseMs: number
+  maxAudioMs: number
+  queueCapacity: number
+}
+
+type Segment = { segment: number; phase: 'draft' | 'final' }
+type Inference = Segment & {
+  state: 'working' | 'done' | 'empty' | 'error'
+  elapsedMs?: number | null
+  language?: string | null
+  text?: string | null
+}
+
+export type PipelineEvent = { session: number } & (
+  | { kind: 'reset' }
+  | { kind: 'audio'; rms: number; probability: number; gain: number; speech: boolean; bufferedMs: number; silenceMs: number; endSilenceMs: number }
+  | ({ kind: 'segment'; audioMs: number; speechMs: number; cut: 'preview' | 'silence' | 'longPause' | 'limit'; pending: number } & Segment)
+  | ({ kind: 'recognition' } & Inference)
+  | ({ kind: 'translation'; route: 'passthrough' | 'argos' | 'hyMt' } & Inference)
+  | ({ kind: 'dispatch' } & Segment)
+)
+
+type Step<K> = Extract<PipelineEvent, { kind: K }>
+
+export type Trace = {
+  session: number
+  audio?: Step<'audio'>
+  segment?: Step<'segment'>
+  recognition?: Step<'recognition'>
+  recognitionResult?: Step<'recognition'>
+  translation?: Step<'translation'>
+  translationResult?: Step<'translation'>
+  dispatch?: Step<'dispatch'>
+}
+
+export const emptyTrace: Trace = { session: 0 }
+
+export function applyTrace(previous: Trace, event: PipelineEvent): Trace {
+  if (event.session < previous.session) return previous
+  const current = event.session === previous.session ? previous : { session: event.session }
+  // Keep the last result visible while the next segment is being processed.
+  switch (event.kind) {
+    case 'reset': return { session: event.session }
+    case 'recognition':
+      return { ...current, recognition: event, recognitionResult: event.state === 'working' ? current.recognitionResult : event }
+    case 'translation':
+      return { ...current, translation: event, translationResult: event.state === 'working' ? current.translationResult : event }
+    default: return { ...current, [event.kind]: event }
+  }
+}

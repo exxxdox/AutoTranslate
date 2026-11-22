@@ -1,9 +1,9 @@
+use crate::core::SAMPLE_RATE;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use wasapi::{Device, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
-const SAMPLE_RATE: usize = 16_000;
 const SPEAKER_FRONT_CENTER: u32 = 0x4;
 const IDLE_PAUSE: Duration = Duration::from_millis(600);
 const ENDPOINT_CHECK: Duration = Duration::from_millis(500);

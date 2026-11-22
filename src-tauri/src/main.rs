@@ -345,6 +345,20 @@ fn get_timing(state: State<'_, Application>) -> Option<timing::Timing> {
     state.control.lock().unwrap().timing.clone()
 }
 
+#[tauri::command]
+fn get_pipeline_config() -> serde_json::Value {
+    pipeline::config()
+}
+
+fn emit_pipeline_trace(app: &AppHandle, session: u64, data: pipeline::TraceData) {
+    // Raw recognition is diagnostics-only and must stay within the settings window.
+    let _ = app.emit_to(
+        "settings",
+        "pipeline-trace",
+        pipeline::Trace { session, data },
+    );
+}
+
 fn update_status(
     app: &AppHandle,
     control: &mut Control,
@@ -400,7 +414,8 @@ fn start_run(app: &AppHandle, state: &Application) -> Result<(), &'static str> {
     control.run = Some(Arc::clone(&stop));
     control.timing = None;
     let _ = app.emit("timing", &control.timing);
-    state.session.fetch_add(1, Relaxed);
+    let session = state.session.fetch_add(1, Relaxed) + 1;
+    emit_pipeline_trace(app, session, pipeline::TraceData::Reset);
     update_status(app, &mut control, "starting", None, None);
     drop(control);
     let app = app.clone();
@@ -423,9 +438,21 @@ fn start_run(app: &AppHandle, state: &Application) -> Result<(), &'static str> {
                 }
                 match event {
                     pipeline::Event::Subtitle(subtitle, clock) => {
-                        if show_subtitle(&app, &mut control, subtitle)
-                            && let Some(clock) = clock
-                        {
+                        let trace = (subtitle.session, subtitle.segment, subtitle.stage);
+                        if !show_subtitle(&app, &mut control, subtitle) {
+                            return;
+                        }
+                        if trace.2 != "clear" {
+                            emit_pipeline_trace(
+                                &app,
+                                trace.0,
+                                pipeline::TraceData::Dispatch {
+                                    segment: trace.1,
+                                    phase: trace.2,
+                                },
+                            );
+                        }
+                        if let Some(clock) = clock {
                             let timing = clock.dispatched(Instant::now());
                             #[cfg(debug_assertions)]
                             if let Ok(line) = serde_json::to_string(&timing) {
@@ -444,6 +471,11 @@ fn start_run(app: &AppHandle, state: &Application) -> Result<(), &'static str> {
                             let _ = app.emit("status", &control.status);
                         }
                     }
+                    pipeline::Event::Trace(trace) => {
+                        if trace.session == state.session.load(Relaxed) {
+                            emit_pipeline_trace(&app, trace.session, trace.data);
+                        }
+                    }
                 }
             },
         );
@@ -451,6 +483,7 @@ fn start_run(app: &AppHandle, state: &Application) -> Result<(), &'static str> {
         control.run = None;
         let session = state.session.fetch_add(1, Relaxed) + 1;
         show_subtitle(&app, &mut control, pipeline::Subtitle::clear(session, 0));
+        emit_pipeline_trace(&app, session, pipeline::TraceData::Reset);
         match result {
             Err(code) if control.status.state != "idle" => {
                 update_status(&app, &mut control, "error", Some(code), None)
@@ -471,6 +504,7 @@ fn stop_run(app: &AppHandle, state: &Application, control: &mut Control) {
         run.store(true, Relaxed);
         let session = state.session.fetch_add(1, Relaxed) + 1;
         show_subtitle(app, control, pipeline::Subtitle::clear(session, 0));
+        emit_pipeline_trace(app, session, pipeline::TraceData::Reset);
     }
     update_status(app, control, "idle", None, None);
 }
@@ -573,6 +607,7 @@ fn main() {
             get_status,
             get_subtitle,
             get_timing,
+            get_pipeline_config,
             start,
             stop
         ])

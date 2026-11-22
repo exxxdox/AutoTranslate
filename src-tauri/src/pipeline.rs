@@ -1,5 +1,5 @@
 use crate::asr::{Acceleration, Asr, AsrModel, Backend, Recognition};
-use crate::core::{AudioJob, Gate, Queue, Segmenter, SpeechGate};
+use crate::core::{self, AudioJob, Gate, Queue, Segmenter, SpeechGate, samples_to_ms};
 use crate::timing::SegmentClock;
 use crate::translation::{TranslationError, Translator};
 use serde::Serialize;
@@ -13,8 +13,13 @@ use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
 
 const TICK: Duration = Duration::from_millis(25);
 // Three complete Silero windows keep the gate's probabilities on the current audio frame.
-const FRAME: usize = 3 * 512;
+const VAD_WINDOW: usize = 512;
+const VAD_WINDOWS_PER_FRAME: usize = 3;
+const FRAME: usize = VAD_WINDOWS_PER_FRAME * VAD_WINDOW;
+const VAD_CONTEXT_FRAMES: usize = 4;
+const VAD_THREADS: i32 = 1;
 const QUEUE_CAPACITY: usize = 16;
+const TRACE_INTERVAL: Duration = Duration::from_millis(200);
 const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
 /// Subtitle languages with bundled translation support. Keep in sync with the Argos worker.
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
@@ -48,6 +53,93 @@ pub enum Event {
     Subtitle(Subtitle, Option<SegmentClock>),
     Running(Backend, Option<&'static str>),
     DetectedLanguage(Option<String>),
+    Trace(Trace),
+}
+
+pub fn config() -> serde_json::Value {
+    serde_json::json!({
+        "sampleRate": core::SAMPLE_RATE,
+        "channels": 1,
+        "vadWindowSamples": VAD_WINDOW,
+        "vadWindowsPerFrame": VAD_WINDOWS_PER_FRAME,
+        "vadContextFrames": VAD_CONTEXT_FRAMES,
+        "vadThreads": VAD_THREADS,
+        "startProbability": core::START_SPEECH,
+        "keepProbability": core::KEEP_SPEECH,
+        "silentRms": core::SILENT_RMS,
+        "startFrames": core::START_FRAMES,
+        "releaseFrames": core::RELEASE_FRAMES,
+        "preRollMs": samples_to_ms(core::PRE_ROLL),
+        "endSilenceMs": samples_to_ms(core::END_SILENCE),
+        "japaneseEndSilenceMs": samples_to_ms(core::JAPANESE_END_SILENCE),
+        "trailingPadMs": samples_to_ms(core::TRAILING_PAD),
+        "minSpeechMs": samples_to_ms(core::MIN_SPEECH),
+        "previewIntervalMs": samples_to_ms(core::PREVIEW_INTERVAL),
+        "longPhraseMs": samples_to_ms(core::LONG_PHRASE),
+        "maxAudioMs": samples_to_ms(core::MAX_AUDIO),
+        "queueCapacity": QUEUE_CAPACITY
+    })
+}
+
+#[derive(Clone, Serialize)]
+pub struct Trace {
+    pub session: u64,
+    #[serde(flatten)]
+    pub data: TraceData,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum TraceData {
+    Reset,
+    Audio {
+        rms: f32,
+        probability: f32,
+        gain: f32,
+        speech: bool,
+        buffered_ms: usize,
+        silence_ms: usize,
+        end_silence_ms: usize,
+    },
+    Segment {
+        segment: u64,
+        phase: &'static str,
+        audio_ms: usize,
+        speech_ms: u64,
+        cut: &'static str,
+        pending: usize,
+    },
+    Recognition {
+        segment: u64,
+        phase: &'static str,
+        state: &'static str,
+        elapsed_ms: Option<u64>,
+        language: Option<String>,
+        text: Option<String>,
+    },
+    Translation {
+        segment: u64,
+        phase: &'static str,
+        state: &'static str,
+        elapsed_ms: Option<u64>,
+        language: String,
+        text: Option<String>,
+        route: &'static str,
+    },
+    Dispatch {
+        segment: u64,
+        phase: &'static str,
+    },
+}
+
+fn trace_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    // shortcut: cap diagnostic previews at 512 characters, extend if the board needs transcripts.
+    (!trimmed.is_empty()).then(|| trimmed.chars().take(512).collect())
 }
 
 struct Job<T> {
@@ -228,6 +320,7 @@ enum Output {
     CpuFallback,
     Restart,
     Failed(&'static str),
+    Trace(Trace),
 }
 
 struct Packet {
@@ -266,7 +359,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
     let (engine, mut backend, mut acceleration_warning) =
         Asr::start(worker, model_dir, asr_model, acceleration, stop)?;
     let mut vad_params = WhisperVadContextParams::default();
-    vad_params.set_n_threads(1);
+    vad_params.set_n_threads(VAD_THREADS);
     let mut vad = WhisperVadContext::new(vad_bytes, vad_params).map_err(|_| "asr_failed")?;
     let translator =
         Translator::start(worker, model_dir, acceleration, stop).map_err(translation_status)?;
@@ -334,9 +427,10 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         let mut speech_gate = SpeechGate::default();
         let mut generation = 0;
         let mut visible_segment = 0;
+        let mut last_audio_trace = None::<Instant>;
         let mut combined = Vec::new();
-        let mut recent_audio = Vec::with_capacity(FRAME * 5);
-        let mut vad_audio = Vec::with_capacity(FRAME * 4);
+        let mut recent_audio = Vec::with_capacity(FRAME * (VAD_CONTEXT_FRAMES + 1));
+        let mut vad_audio = Vec::with_capacity(FRAME * VAD_CONTEXT_FRAMES);
         let mut result = Ok(());
         while !stop.load(Relaxed) {
             let mut reset = generation != capture_generation.load(Relaxed);
@@ -402,7 +496,14 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             ));
                         }
                     }
-                    Output::Text(_) | Output::DetectedLanguage { .. } => {}
+                    Output::Trace(trace)
+                        if !reset
+                            && generation == capture_generation.load(Relaxed)
+                            && trace.session == session.load(Relaxed) =>
+                    {
+                        emit(Event::Trace(trace));
+                    }
+                    Output::Text(_) | Output::Trace(_) | Output::DetectedLanguage { .. } => {}
                 }
             }
             if result.is_err() {
@@ -429,10 +530,15 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 combined.clear();
                 recent_audio.clear();
                 visible_segment = 0;
+                last_audio_trace = None;
                 *asr_jobs.lock().unwrap() = Queue::new(QUEUE_CAPACITY);
                 *translation_jobs.lock().unwrap() = Queue::new(QUEUE_CAPACITY);
                 emit(Event::DetectedLanguage(None));
                 emit(Event::Subtitle(Subtitle::clear(active_session, 0), None));
+                emit(Event::Trace(Trace {
+                    session: active_session,
+                    data: TraceData::Reset,
+                }));
             }
             let Some(packet) = packet.filter(|packet| packet.generation == generation) else {
                 continue;
@@ -442,7 +548,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
             for frame in frames.by_ref() {
                 recent_audio.extend_from_slice(frame);
                 // Silero needs recent context to avoid treating every short frame as a new recording.
-                if recent_audio.len() > FRAME * 4 {
+                if recent_audio.len() > FRAME * VAD_CONTEXT_FRAMES {
                     recent_audio.drain(..FRAME);
                 }
                 let gain = vad_gain(&recent_audio);
@@ -452,13 +558,43 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     result = Err("asr_failed");
                     break;
                 }
-                let speech = speech_gate.update(frame, vad.probabilities());
+                let probabilities = vad.probabilities();
+                let speech = speech_gate.update(frame, probabilities);
                 let final_audio = segmenter.push(frame, speech, packet.timestamp);
+                let now = Instant::now();
+                if last_audio_trace.is_none_or(|last| now.duration_since(last) >= TRACE_INTERVAL) {
+                    last_audio_trace = Some(now);
+                    let rms = (frame.iter().map(|sample| sample * sample).sum::<f32>()
+                        / frame.len() as f32)
+                        .sqrt();
+                    let probability = probabilities
+                        .iter()
+                        .rev()
+                        .take(VAD_WINDOWS_PER_FRAME)
+                        .copied()
+                        .fold(0.0, f32::max);
+                    emit(Event::Trace(Trace {
+                        session: active_session,
+                        data: TraceData::Audio {
+                            rms,
+                            probability,
+                            gain,
+                            speech,
+                            buffered_ms: segmenter.buffered_ms(),
+                            silence_ms: segmenter.silence_ms(),
+                            end_silence_ms: segmenter.end_silence_ms(),
+                        },
+                    }));
+                }
                 let is_final = final_audio.is_some();
                 if let Some(audio) = final_audio.or_else(|| segmenter.preview()) {
                     // Drafts have a freshness budget. Finals can wait for the bounded queue to drain.
-                    let budget = Duration::from_secs(6 + (audio.samples.len() / 16_000) as u64);
-                    enqueue(
+                    let audio_ms = samples_to_ms(audio.samples.len());
+                    let budget =
+                        Duration::from_secs(6 + (audio.samples.len() / core::SAMPLE_RATE) as u64);
+                    let (segment, speech_ms, cut) =
+                        (audio.segment, audio.speech_ms, audio.cut.id());
+                    let pending = enqueue(
                         &asr_jobs,
                         Job {
                             session: active_session,
@@ -477,6 +613,17 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             data: audio,
                         },
                     );
+                    emit(Event::Trace(Trace {
+                        session: active_session,
+                        data: TraceData::Segment {
+                            segment,
+                            phase: phase(is_final),
+                            audio_ms,
+                            speech_ms,
+                            cut,
+                            pending,
+                        },
+                    }));
                 }
             }
             if result.is_err() {
@@ -498,7 +645,11 @@ fn vad_gain(samples: &[f32]) -> f32 {
     0.25 / peak.clamp(0.0625, 0.25)
 }
 
-fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) {
+fn phase(finalized: bool) -> &'static str {
+    if finalized { "final" } else { "draft" }
+}
+
+fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) -> usize {
     let mut queue = queue.lock().unwrap();
     let now = Instant::now();
     let finalized = job.clock.is_some();
@@ -521,6 +672,7 @@ fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) {
     } else {
         queue.push_if_space(job);
     }
+    queue.len()
 }
 
 fn recognize(
@@ -555,6 +707,20 @@ fn recognize(
         let mut clock = job.clock.take();
         let is_final = clock.is_some();
         let decode_start = Instant::now();
+        let report = |state, elapsed_ms, language, text| {
+            let _ = output.send(Output::Trace(Trace {
+                session: job.session,
+                data: TraceData::Recognition {
+                    segment: job.segment,
+                    phase: phase(is_final),
+                    state,
+                    elapsed_ms,
+                    language,
+                    text,
+                },
+            }));
+        };
+        report("working", None, None, None);
         let mut publish = |result: Recognition, settled: bool| {
             if !job.live(session) {
                 return;
@@ -623,7 +789,7 @@ fn recognize(
                     clock: final_clock,
                     data: text,
                 },
-                job.data.forced,
+                job.data.cut.forced(),
                 (job.data.speech_start, job.data.speech_end),
                 Instant::now(),
                 &mut send_text,
@@ -639,19 +805,46 @@ fn recognize(
                     backend = Backend::Cpu;
                     let _ = output.send(Output::CpuFallback);
                     if !job.live(session) {
+                        if job.session == session.load(Relaxed) {
+                            report(
+                                "empty",
+                                Some(decode_start.elapsed().as_millis() as u64),
+                                None,
+                                None,
+                            );
+                        }
                         continue;
                     }
                     result = engine.decode(&job.data.samples, stop, |draft| publish(draft, false));
                 }
                 Err(error) => {
+                    report(
+                        "error",
+                        Some(decode_start.elapsed().as_millis() as u64),
+                        None,
+                        None,
+                    );
                     let _ = output.send(Output::Failed(error));
                     break;
                 }
             }
         }
+        let elapsed = Some(decode_start.elapsed().as_millis() as u64);
         match result {
-            Ok(result) => publish(result, true),
+            Ok(result) => {
+                if job.session == session.load(Relaxed) && !stop.load(Relaxed) {
+                    let text = trace_text(&result.text);
+                    report(
+                        if text.is_some() { "done" } else { "empty" },
+                        elapsed,
+                        result.language.clone(),
+                        text,
+                    );
+                }
+                publish(result, true);
+            }
             Err(error) if !stop.load(Relaxed) => {
+                report("error", elapsed, None, None);
                 let _ = output.send(Output::Failed(error));
                 break;
             }
@@ -679,12 +872,38 @@ fn translate(
             continue;
         }
         let translation_start = Instant::now();
-        let translated = translator.translate(
-            &job.data.language,
-            &job.data.value,
-            job.clock.is_some(),
-            stop,
-        );
+        let finalized = job.clock.is_some();
+        let route = match (job.data.language.as_str(), finalized) {
+            ("zh" | "yue", _) => "passthrough",
+            (_, true) => "hyMt",
+            _ => "argos",
+        };
+        let report = |state, elapsed_ms, text| {
+            let _ = output.send(Output::Trace(Trace {
+                session: job.session,
+                data: TraceData::Translation {
+                    segment: job.segment,
+                    phase: phase(finalized),
+                    state,
+                    elapsed_ms,
+                    language: job.data.language.clone(),
+                    text,
+                    route,
+                },
+            }));
+        };
+        report("working", None, None);
+        let translated = translator.translate(&job.data.language, &job.data.value, finalized, stop);
+        if job.session == session.load(Relaxed) && !stop.load(Relaxed) {
+            let elapsed = Some(translation_start.elapsed().as_millis() as u64);
+            match &translated {
+                Ok(text) => {
+                    let text = trace_text(text);
+                    report(if text.is_some() { "done" } else { "empty" }, elapsed, text);
+                }
+                Err(_) => report("error", elapsed, None),
+            }
+        }
         if let Some(clock) = &mut job.clock {
             clock.translated(translation_start, Instant::now());
         }
@@ -732,6 +951,28 @@ fn translation_status(error: TranslationError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_events_keep_kind_and_session_and_bound_text_by_character() {
+        let text = "語".repeat(600);
+        let trace = Trace {
+            session: 4,
+            data: TraceData::Recognition {
+                segment: 7,
+                phase: "final",
+                state: "done",
+                elapsed_ms: Some(123),
+                language: Some("ja".into()),
+                text: trace_text(&text),
+            },
+        };
+        let value = serde_json::to_value(trace).unwrap();
+        assert_eq!(value["kind"], "recognition");
+        assert_eq!(value["session"], 4);
+        assert_eq!(value["segment"], 7);
+        assert_eq!(value["elapsedMs"], 123);
+        assert_eq!(value["text"].as_str().unwrap().chars().count(), 512);
+    }
     use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
     fn recognized_job(

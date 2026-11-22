@@ -2,6 +2,26 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { formatSpeechLanguages, getLocale, nextSubtitle, rollSubtitles, type Subtitle, type SubtitleRoll } from '../src/presentation.ts'
 import { defaults, modelDownloadState, setSubtitleStyle } from '../src/desktop.ts'
+import { applyTrace, emptyTrace } from '../src/trace.ts'
+
+test('pipeline stations retain independent segment IDs and show the latest finished text during new work', () => {
+  let trace = applyTrace(emptyTrace, {
+    session: 2, kind: 'recognition', segment: 4, phase: 'final', state: 'done', text: 'Source',
+  })
+  trace = applyTrace(trace, { session: 2, kind: 'recognition', segment: 5, phase: 'draft', state: 'working' })
+  trace = applyTrace(trace, {
+    session: 2, kind: 'translation', segment: 4, phase: 'final', state: 'working', language: 'en', route: 'hyMt',
+  })
+  assert.equal(trace.recognition?.segment, 5)
+  assert.equal(trace.recognitionResult?.text, 'Source')
+  assert.equal(trace.translation?.segment, 4)
+  assert.deepEqual(applyTrace(trace, { session: 1, kind: 'reset' }), trace)
+  const reset = applyTrace(trace, { session: 3, kind: 'reset' })
+  assert.equal(reset.recognitionResult, undefined)
+  assert.equal(reset.translation, undefined)
+  assert.equal(applyTrace(reset, { session: 2, kind: 'dispatch', segment: 4, phase: 'final' }), reset)
+  assert.equal(applyTrace(reset, { session: 3, kind: 'dispatch', segment: 1, phase: 'final' }).dispatch?.segment, 1)
+})
 
 test('each model row reports its own install, partial download or failure state', () => {
   assert.equal(modelDownloadState(undefined, false, false), 'modelStatusUnknown')

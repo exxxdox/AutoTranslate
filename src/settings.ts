@@ -1,12 +1,11 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { copy, type CopyKey } from './copy'
+import { bindDashboard, dashboardMarkup } from './dashboard'
 import { defaults, modelDownloadState, modelGroups, setSubtitleStyle,
   type ModelGroup, type ModelProgress, type ModelStatus, type Option, type Settings, type Status, type Timing, type Usage } from './desktop'
 import { formatSpeechLanguages, getLocale } from './presentation'
-
-const timingFields = ['speechMs', 'segmentationMs', 'asrQueueMs', 'asrMs',
-  'translationQueueMs', 'translationMs', 'dispatchMs', 'endToDispatchMs'] as const satisfies readonly (keyof Timing)[]
+import { applyTrace, emptyTrace, type PipelineConfig, type PipelineEvent } from './trace'
 
 export async function renderSettings(root: HTMLElement, desktop: boolean) {
   document.body.dataset.view = 'settings'
@@ -17,6 +16,10 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
           <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
           <h1 class="text-xl font-semibold tracking-tight">AutoTranslate</h1>
         </div>
+        <nav class="page-switch flex gap-1">
+          <button id="show-settings" class="page-button" type="button" aria-controls="settings-page" aria-pressed="true" data-copy="settingsPage"></button>
+          <button id="show-dashboard" class="page-button" type="button" aria-controls="dashboard-page" aria-pressed="false" data-copy="dashboardPage"></button>
+        </nav>
         <div class="flex flex-wrap items-center gap-2">
           <label for="locale" class="muted sr-only text-xs sm:not-sr-only" data-copy="language"></label>
           <select id="locale" class="control">
@@ -26,30 +29,16 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
           </select>
         </div>
       </header>
-      <main class="grid gap-2.5 pt-2.5">
+      <main id="settings-page" class="grid gap-2.5 pt-2.5">
         <section class="section live-section" aria-labelledby="live-title">
           <div class="live-status min-w-0">
             <h2 id="live-title" data-copy="live"></h2>
             <p id="status" class="status text-xs" role="status"></p>
             <p id="backend" class="muted text-xs" hidden></p>
           </div>
-          <dl class="live-metrics grid grid-cols-3 gap-2 text-xs sm:grid-cols-[1.65fr_repeat(3,1fr)]">
-            <div class="col-span-3 min-w-0 sm:col-span-1">
-              <dt class="muted" data-copy="detectedLanguage"></dt>
-              <dd id="detected-language" class="wrap-anywhere font-medium"></dd>
-            </div>
-            <div>
-              <dt class="muted" data-copy="memory"></dt>
-              <dd id="usage-memory" class="font-medium tabular-nums"></dd>
-            </div>
-            <div>
-              <dt class="muted" data-copy="vram"></dt>
-              <dd id="usage-vram" class="font-medium tabular-nums"></dd>
-            </div>
-            <div>
-              <dt class="muted" data-copy="cpu"></dt>
-              <dd id="usage-cpu" class="font-medium tabular-nums"></dd>
-            </div>
+          <dl class="live-metrics text-xs">
+            <dt class="muted" data-copy="detectedLanguage"></dt>
+            <dd id="detected-language" class="wrap-anywhere font-medium"></dd>
           </dl>
           <div class="live-actions grid justify-items-start gap-1.5">
             <button id="toggle" class="button primary" type="button"></button>
@@ -146,17 +135,8 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
             </section>
           </div>
         </div>
-        <section class="section timing-section" aria-labelledby="timing-title">
-          <h2 id="timing-title" data-copy="timing"></h2>
-          <p id="timing-empty" class="muted text-xs leading-relaxed" data-copy="timingEmpty"></p>
-          <dl id="timing" class="grid grid-cols-2 gap-1.5 text-xs sm:grid-cols-8" hidden>
-            ${timingFields.map(key => `<div>
-              <dt class="muted" data-copy="${key}"></dt>
-              <dd class="font-medium tabular-nums" data-timing="${key}"></dd>
-            </div>`).join('')}
-          </dl>
-        </section>
       </main>
+      ${dashboardMarkup}
     </div>`
 
   const byId = <T extends HTMLElement>(id: string) => root.querySelector<T>(`#${id}`)!
@@ -177,17 +157,16 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     progress: byId<HTMLProgressElement>(`${group}-progress`),
     file: byId(`${group}-file`),
   }))
-  const usageMemory = byId('usage-memory')
-  const usageVram = byId('usage-vram')
-  const usageCpu = byId('usage-cpu')
+  const settingsPage = byId('settings-page')
+  const dashboardPage = byId('dashboard-page')
+  const showSettings = byId('show-settings')
+  const showDashboard = byId('show-dashboard')
+  const dashboard = bindDashboard(dashboardPage)
   const preview = byId('preview')
   const statusLine = byId('status')
   const backendLine = byId('backend')
   const detectedLanguage = byId('detected-language')
   const supportedLanguages = byId('supported-languages')
-  const timingGrid = byId('timing')
-  const timingEmpty = byId('timing-empty')
-  const timingValues = timingFields.map(key => root.querySelector<HTMLElement>(`[data-timing="${key}"]`)!)
   const acceleration = byId<HTMLSelectElement>('acceleration')
   const translatedNodes = root.querySelectorAll<HTMLElement>('[data-copy]')
   const fixedInputs = [language, device, fontSize, opacity, position, monitor]
@@ -196,6 +175,8 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   let status: Status = { state: 'idle', message: null, backend: null, detectedLanguage: null, supportedLanguages: [] }
   let timing: Timing | null = null
   let usage: Usage | null = null
+  let trace = emptyTrace
+  let pipelineConfig: PipelineConfig | null = null
   let modelProgress: ModelProgress | null = null
   let modelInventory = new Map<ModelGroup, ModelStatus>()
   const modelFailures = new Set<ModelGroup>()
@@ -236,6 +217,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     asrModel.disabled = acceleration.disabled = !desktop || pending !== null || active
     for (const control of fixedInputs) control.disabled = pending === 'loading'
     renderModels(active)
+    renderDashboard()
   }
 
   function renderModels(active: boolean) {
@@ -274,26 +256,22 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     showOptions(device, devices, 'defaultDevice', settings.deviceId)
     showOptions(monitor, monitors, 'defaultMonitor', settings.monitor)
     renderStatus()
-    renderTiming()
-    renderUsage()
   }
 
-  function renderUsage() {
-    const megabytes = (value: number) => `${new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(value)} MB`
-    usageMemory.textContent = usage ? megabytes(usage.memoryMb) : '—'
-    usageVram.textContent = usage?.vramMb != null ? megabytes(usage.vramMb) : '—'
-    usageCpu.textContent = usage?.cpuPercent != null
-      ? `${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(usage.cpuPercent)}%`
-      : '—'
+  function renderDashboard() {
+    if (dashboardPage.hidden) return
+    // The last published timing can outlive its audio session in the desktop snapshot.
+    const currentTiming = timing?.session === trace.session ? timing : null
+    dashboard.render(locale, settings, status, statusLine.textContent ?? '', trace, pipelineConfig, currentTiming, usage)
   }
 
-  function renderTiming() {
-    timingGrid.hidden = timing === null
-    timingEmpty.hidden = timing !== null
-    const format = new Intl.NumberFormat(locale)
-    timingFields.forEach((key, index) => {
-      timingValues[index].textContent = timing ? `${format.format(timing[key])} ms` : ''
-    })
+  function selectPage(openDashboard: boolean) {
+    dashboardPage.hidden = !openDashboard
+    settingsPage.hidden = openDashboard
+    showDashboard.setAttribute('aria-pressed', String(openDashboard))
+    showSettings.setAttribute('aria-pressed', String(!openDashboard))
+    supportedLanguages.closest('details')!.open = false
+    renderDashboard()
   }
 
   function renderPreview() {
@@ -405,6 +383,8 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     }
   }
 
+  showSettings.addEventListener('click', () => selectPage(false))
+  showDashboard.addEventListener('click', () => selectPage(true))
   language.addEventListener('change', () => {
     onChange({ locale: language.value || null })
     renderLanguage()
@@ -451,7 +431,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
       listen<Timing | null>('timing', ({ payload }) => {
         timing = payload
         timingRevision += 1
-        renderTiming()
+        renderDashboard()
       }),
       listen<ModelProgress>('model-progress', ({ payload }) => {
         modelProgress = payload
@@ -459,9 +439,20 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
       }),
       listen<Usage>('usage', ({ payload }) => {
         usage = payload
-        renderUsage()
+        renderDashboard()
+      }),
+      listen<PipelineEvent>('pipeline-trace', ({ payload }) => {
+        const next = applyTrace(trace, payload)
+        if (trace === next) return
+        trace = next
+        renderDashboard()
+        dashboard.pulse(payload)
       }),
     ])
+    void invoke<PipelineConfig>('get_pipeline_config').then(config => {
+      pipelineConfig = config
+      renderDashboard()
+    }).catch(() => { /* Measurements can still be displayed while configuration is unavailable. */ })
     const [loadedSettings, directory] = await Promise.all([
       invoke<Settings>('get_settings'),
       invoke<string>('model_directory'),
