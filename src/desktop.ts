@@ -13,6 +13,18 @@ export type Option = { id: string; name: string }
 
 export type ModelProgress = { file: string; downloaded: number; total: number }
 
+export const modelGroups = ['vad', 'recognition', 'runtime', 'gpuRuntime', 'liveTranslation', 'finalTranslation'] as const
+export type ModelGroup = typeof modelGroups[number]
+export type ModelStatus = { ready: boolean; installed: number; total: number }
+
+export function modelDownloadState(model: ModelStatus | undefined, downloading: boolean, failed: boolean) {
+  if (downloading) return 'downloading'
+  if (failed) return 'model_setup_failed'
+  if (!model) return 'modelStatusUnknown'
+  if (model.ready) return 'modelInstalled'
+  return model.installed > 0 ? 'modelPartial' : 'modelNotInstalled'
+}
+
 export type Usage = { memoryMb: number; vramMb: number | null; cpuPercent: number | null }
 
 export type Status = {

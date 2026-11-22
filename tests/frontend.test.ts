@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { formatSpeechLanguages, getLocale, nextSubtitle, rollSubtitles, type Subtitle, type SubtitleRoll } from '../src/presentation.ts'
-import { defaults, setSubtitleStyle } from '../src/desktop.ts'
+import { defaults, modelDownloadState, setSubtitleStyle } from '../src/desktop.ts'
+
+test('each model row reports its own install, partial download or failure state', () => {
+  assert.equal(modelDownloadState(undefined, false, false), 'modelStatusUnknown')
+  assert.equal(modelDownloadState({ ready: false, installed: 0, total: 2 }, false, false), 'modelNotInstalled')
+  assert.equal(modelDownloadState({ ready: false, installed: 1, total: 2 }, false, false), 'modelPartial')
+  assert.equal(modelDownloadState({ ready: true, installed: 2, total: 2 }, false, false), 'modelInstalled')
+  assert.equal(modelDownloadState(undefined, true, false), 'downloading')
+  assert.equal(modelDownloadState(undefined, false, true), 'model_setup_failed')
+})
 
 const final = { session: 2, segment: 5, stage: 'final', text: '我不会去。' } satisfies Subtitle
 

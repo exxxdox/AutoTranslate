@@ -32,9 +32,9 @@ NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri �
 | 中 | Qwen3-ASR 0.6B BF16 | 约 1.89 GB |
 | 高 | Qwen3-ASR 1.7B Q8 | 约 2.52 GB |
 
-「下载所选模型」下载当前档位的解码权重和音频投影器，并补齐共享的运行时、VAD、Argos 和 Hy-MT2 文件。外语定稿使用 Hy-MT2 直接译成简体中文，约 1.13 GB 的权重由所有档位共用，首次外语定稿时加载。Vulkan 运行时下载失败时，已备齐的模型仍可通过 CPU 离线使用。已下载的其它档位可离线切换。模型写到设置中选定的目录，默认是 `~/.config/AutoTranslate`，在 Windows 上即 `%USERPROFILE%\.config\AutoTranslate`。
+「本地模型」分别提供 Silero VAD、所选档位的 Qwen3-ASR 权重和音频投影器、CPU 运行时、可选的 Vulkan 运行时、Argos 实时翻译语言包和 Hy-MT2 定稿翻译模型的下载入口。每项独立显示安装状态、当前文件和下载进度，失败后可在该项重试。外语定稿使用 Hy-MT2 直接译成简体中文，约 1.13 GB 的权重由所有档位共用，首次外语定稿时加载。备齐 CPU 运行时即可使用 CPU 推理。已下载的其他识别档位可离线切换。模型写入 `~/.config/AutoTranslate`，在 Windows 上即 `%USERPROFILE%\.config\AutoTranslate`。
 
-网络环境无法访问某个官方模型源时，可将 [模型清单](../sidecar/model-sources.json) 列出的文件放入同一个目录，按 [翻译进程说明](../sidecar/README.md) 校验、导入，再在设置中选择准备好的模型根目录。安装、模型和 WebView2 就绪后，可断网启动、播放并翻译。
+网络环境无法访问某个官方模型源时，可将 [模型清单](../sidecar/model-sources.json) 列出的文件放入同一个目录，按 [翻译进程说明](../sidecar/README.md) 校验并导入到设置显示的模型目录。安装、模型和 WebView2 就绪后，可断网启动、播放并翻译。
 
 ## 验证
 

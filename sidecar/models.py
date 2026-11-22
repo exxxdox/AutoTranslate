@@ -15,6 +15,7 @@ USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoTranslate/0.1'
 MAX_MODEL_SIZE = 1024 * 1024 * 1024
 MAX_GGUF_SIZE = 3 * MAX_MODEL_SIZE
 MANIFEST = Path(__file__).with_name('model-sources.json')
+MODEL_GROUPS = ('recognition', 'vad', 'runtime', 'gpuRuntime', 'liveTranslation', 'finalTranslation')
 
 
 def checksum(path):
@@ -116,27 +117,80 @@ def prepare_candidate(entry, candidate, source_directory):
         raise ValueError(f'SHA-256 does not match the release manifest: {file_name}')
 
 
-def install_models(destination, source_directory=None, manifest=None, *, asr_model=None):
+def model_group(entry):
+    if 'tier' in entry:
+        return 'recognition'
+    if 'runtime' in entry:
+        return {'cpu': 'runtime', 'gpu': 'gpuRuntime'}[entry['runtime']]
+    if 'route' in entry:
+        return 'liveTranslation'
+    if entry.get('role') == 'translation':
+        return 'finalTranslation'
+    return 'vad'
+
+
+def selected_entries(manifest, asr_model):
+    recognizers = {entry['tier'] for entry in manifest if 'tier' in entry}
+    if recognizers and asr_model not in recognizers:
+        raise ValueError('Unknown speech recognition model')
+    return [entry for entry in manifest if entry.get('tier', asr_model) == asr_model]
+
+
+def installed_path(destination, entry):
+    if route := entry.get('route'):
+        return destination / ('argos/translate-' + '_'.join(route))
+    return destination / entry['file']
+
+
+def has_verified_package(path, sha256):
+    try:
+        marker = path / '.autotranslate-sha256'
+        return (has_package_files(path) and marker.read_text(encoding='ascii').strip() == sha256)
+    except (OSError, UnicodeError):
+        return False
+
+
+def is_present(destination, entry):
+    path = installed_path(destination, entry)
+    if 'route' in entry:
+        return has_verified_package(path, entry['sha256'])
+    try:
+        info = path.stat()
+        # Inventory stays quick for multi-GB weights. Installation and inference still verify digests.
+        return stat.S_ISREG(info.st_mode) and info.st_size > 0
+    except OSError:
+        return False
+
+
+def model_status(destination, asr_model='low', manifest=None):
+    entries = selected_entries(read_manifest() if manifest is None else manifest, asr_model)
+    result = []
+    for group in MODEL_GROUPS:
+        matches = [entry for entry in entries if model_group(entry) == group]
+        installed = sum(is_present(destination, entry) for entry in matches)
+        total = len(matches)
+        result.append({'id': group, 'installed': installed, 'total': total, 'ready': total > 0 and installed == total})
+    return result
+
+
+def install_models(destination, source_directory=None, manifest=None, *, asr_model=None, group=None):
     if manifest is None:
         manifest = read_manifest()
     if asr_model is None:
         asr_model = 'low'
-    recognizers = {entry['tier'] for entry in manifest if 'tier' in entry}
-    if recognizers and asr_model not in recognizers:
-        raise ValueError('Unknown speech recognition model')
+    if group is not None and group not in MODEL_GROUPS:
+        raise ValueError('Unknown model group')
+    entries = selected_entries(manifest, asr_model)
     destination.mkdir(parents=True, exist_ok=True)
     # Install everything needed for offline CPU recognition before the optional Vulkan backend.
-    for entry in sorted(manifest, key=lambda item: item.get('runtime') == 'gpu'):
-        file_name, expected = entry['file'], entry['sha256']
-        # Keep other installed presets untouched and share VAD and Argos across all presets.
-        tier = entry.get('tier')
-        if tier is not None and tier != asr_model:
+    for entry in sorted(entries, key=lambda item: item.get('runtime') == 'gpu'):
+        if group is not None and model_group(entry) != group:
             continue
+        file_name, expected = entry['file'], entry['sha256']
         route = entry.get('route')
-        installed = destination / ('argos/translate-' + '_'.join(route) if route else file_name)
-        marker = installed / '.autotranslate-sha256'
+        installed = installed_path(destination, entry)
         if route:
-            if marker.is_file() and marker.read_text(encoding='ascii').strip() == expected and has_package_files(installed):
+            if has_verified_package(installed, expected):
                 continue
         elif installed.is_file() and checksum(installed) == expected:
             continue
@@ -148,7 +202,8 @@ def install_models(destination, source_directory=None, manifest=None, *, asr_mod
             try:
                 prepare_candidate(entry, candidate, source_directory)
             except (OSError, ValueError, HTTPException):
-                if entry.get('runtime') != 'gpu':
+                # A targeted GPU install must report failures to its own download row.
+                if group is not None or entry.get('runtime') != 'gpu':
                     raise
                 print('Vulkan runtime unavailable. CPU recognition files are ready.', file=sys.stderr, flush=True)
                 continue
@@ -157,7 +212,7 @@ def install_models(destination, source_directory=None, manifest=None, *, asr_mod
                 candidate.replace(installed)
                 continue
             extracted = extract_package(candidate, staging, route)
-            (extracted / marker.name).write_text(expected, encoding='ascii')
+            (extracted / '.autotranslate-sha256').write_text(expected, encoding='ascii')
             installed.parent.mkdir(exist_ok=True)
             # Keep the old model usable if a replacement cannot be moved into place.
             backup = staging / '.previous'

@@ -108,6 +108,14 @@ struct ModelProgress {
     total: u64,
 }
 
+#[derive(Deserialize, Serialize)]
+struct ModelStatus {
+    id: String,
+    ready: bool,
+    installed: usize,
+    total: usize,
+}
+
 #[tauri::command]
 fn get_settings(state: State<'_, Application>) -> Settings {
     state.control.lock().unwrap().settings.clone()
@@ -236,7 +244,29 @@ fn worker_path() -> Result<PathBuf, &'static str> {
 }
 
 #[tauri::command]
-async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
+async fn get_model_status(
+    app: AppHandle,
+    asr_model: AsrModel,
+) -> Result<Vec<ModelStatus>, &'static str> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Application>();
+        let output = translation::worker_command(&worker_path()?)
+            .arg("--model-status")
+            .arg(&state.default_model_directory)
+            .args(["--asr-model", asr_model.id()])
+            .output()
+            .map_err(|_| "model_status_failed")?;
+        if !output.status.success() {
+            return Err("model_status_failed");
+        }
+        serde_json::from_slice(&output.stdout).map_err(|_| "model_status_failed")
+    })
+    .await
+    .map_err(|_| "model_status_failed")?
+}
+
+#[tauri::command]
+async fn prepare_models(app: AppHandle, group: String) -> Result<String, &'static str> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Application>();
         let (path, model) = {
@@ -256,6 +286,8 @@ async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
                 .arg(&path)
                 .arg("--asr-model")
                 .arg(model.id())
+                .arg("--model-group")
+                .arg(&group)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
@@ -281,9 +313,13 @@ async fn prepare_models(app: AppHandle) -> Result<String, &'static str> {
         if result.is_ok()
             && control.settings.asr_model == model
             && state.default_model_directory == path
+            // A download from a different stage cannot clear the last missing-model error.
             && matches!(
-                control.status.message,
-                Some("asr_model_missing" | "model_missing" | "qwen_runtime_missing")
+                (control.status.message, group.as_str()),
+                (Some("asr_model_missing"), "recognition")
+                    | (Some("vad_model_missing"), "vad")
+                    | (Some("qwen_runtime_missing"), "runtime" | "gpuRuntime")
+                    | (Some("model_missing"), "runtime" | "liveTranslation" | "finalTranslation")
             )
         {
             update_status(&app, &mut control, "idle", None, None);
@@ -532,6 +568,7 @@ fn main() {
             list_devices,
             list_monitors,
             model_directory,
+            get_model_status,
             prepare_models,
             get_status,
             get_subtitle,

@@ -259,9 +259,9 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         session,
     } = inputs;
     let vad_path = model_dir.join(VAD_MODEL);
-    let vad_bytes = vad_path.to_str().ok_or("model_missing")?;
+    let vad_bytes = vad_path.to_str().ok_or("vad_model_missing")?;
     if !vad_path.is_file() {
-        return Err("model_missing");
+        return Err("vad_model_missing");
     }
     let (engine, mut backend, mut acceleration_warning) =
         Asr::start(worker, model_dir, asr_model, acceleration, stop)?;

@@ -7,10 +7,38 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from models import MANIFEST, USER_AGENT, install_models, prepare_candidate
+from models import MANIFEST, USER_AGENT, install_models, model_status, prepare_candidate
 
 
 class ModelInstallTest(unittest.TestCase):
+    def test_independent_download_and_inventory_use_the_same_groups(self):
+        manifest = json.loads(MANIFEST.read_text(encoding='utf-8'))
+        before = {item['id']: item for item in model_status(self.destination, 'high', manifest)}
+        self.assertEqual({key: item['total'] for key, item in before.items()}, {
+            'recognition': 2, 'vad': 1, 'runtime': 1, 'gpuRuntime': 1,
+            'liveTranslation': 12, 'finalTranslation': 1,
+        })
+        self.assertTrue(all(not item['ready'] for item in before.values()))
+
+        source = self.source / 'high-weights.gguf'
+        source.write_bytes(b'verified weights')
+        projector = self.source / 'high-projector.gguf'
+        projector.write_bytes(b'verified projector')
+        translation = self.source / 'translation.gguf'
+        translation.write_bytes(b'verified translation')
+        manifest = (self.manifest(source, tier='high')
+                    + self.manifest(projector, tier='high')
+                    + self.manifest(translation, role='translation'))
+        install_models(self.destination, self.source, manifest, asr_model='high', group='finalTranslation')
+        self.assertEqual([path.name for path in self.destination.iterdir()], [translation.name])
+
+        (self.destination / source.name).write_bytes(source.read_bytes())
+        with patch('models.checksum', side_effect=AssertionError('inventory must remain lightweight')):
+            after = {item['id']: item for item in model_status(self.destination, 'high', manifest)}
+        self.assertTrue(after['finalTranslation']['ready'])
+        self.assertEqual(after['recognition']['installed'], 1)
+        self.assertFalse(after['recognition']['ready'])
+
     def test_translation_weights_are_shared_and_use_the_large_weight_size_limit(self):
         manifest = json.loads(MANIFEST.read_text(encoding='utf-8'))
         weights = [entry for entry in manifest if entry.get('role') == 'translation']
@@ -155,6 +183,10 @@ class ModelInstallTest(unittest.TestCase):
                          ['https://release.example/cpu', 'https://release.example/gpu'])
         self.assertTrue((self.destination / cpu.name).is_file())
         self.assertFalse((self.destination / gpu.name).exists())
+        with patch('models.urlopen', side_effect=TimeoutError()) as download:
+            with self.assertRaises(TimeoutError):
+                install_models(self.destination, manifest=manifest, group='gpuRuntime')
+        self.assertEqual(download.call_args.args[0].full_url, 'https://release.example/gpu')
 
     def test_imports_verified_argos_package_and_reuses_existing_files(self):
         archive = self.source / 'package.argosmodel'
@@ -167,6 +199,9 @@ class ModelInstallTest(unittest.TestCase):
         archive.unlink()
         install_models(self.destination, self.source, manifest)
         self.assertEqual((self.destination / 'argos/translate-en_zh/model/model.bin').read_bytes(), b'weights')
+        live = next(item for item in model_status(self.destination, manifest=manifest)
+                    if item['id'] == 'liveTranslation')
+        self.assertTrue(live['ready'])
 
     def test_rejects_zip_path_escape(self):
         archive = self.source / 'package.argosmodel'
