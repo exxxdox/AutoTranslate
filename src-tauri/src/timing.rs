@@ -54,6 +54,13 @@ impl SegmentClock {
         self.previous_end = finished;
     }
 
+    pub fn joining(mut self, previous: Self) -> Self {
+        // Preserve the displayed row while measuring the pipeline from the last speech frame.
+        self.timing.segment = previous.timing.segment;
+        self.timing.speech_ms += previous.timing.speech_ms;
+        self
+    }
+
     pub fn translated(&mut self, started: Instant, finished: Instant) {
         self.timing.translation_queue_ms = milliseconds(self.previous_end, started);
         self.timing.translation_ms = milliseconds(started, finished);
@@ -74,6 +81,24 @@ fn milliseconds(start: Instant, end: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_subtitle_keeps_the_first_row_and_measures_from_last_speech() {
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let first = SegmentClock::new(2, 7, 800, at(100), at(400));
+        let mut last = SegmentClock::new(2, 8, 500, at(900), at(1100));
+        last.recognized(at(1150), at(1250));
+        let mut joined = last.joining(first);
+        joined.translated(at(1280), at(1350));
+        let result = joined.dispatched(at(1400));
+        assert_eq!(
+            (result.session, result.segment, result.speech_ms),
+            (2, 7, 1300)
+        );
+        assert_eq!(result.translation_queue_ms, 30);
+        assert_eq!(result.end_to_dispatch_ms, 500);
+    }
     use std::time::Duration;
 
     #[test]

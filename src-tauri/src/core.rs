@@ -148,8 +148,10 @@ impl SpeechGate {
 pub struct AudioJob {
     pub segment: u64,
     pub speech_ms: u64,
+    pub speech_start: Instant,
     pub speech_end: Instant,
     pub samples: Vec<f32>,
+    pub forced: bool,
 }
 
 #[derive(Default)]
@@ -160,10 +162,16 @@ pub struct Segmenter {
     voiced: usize,
     segment: u64,
     last_preview: usize,
+    speech_start: Option<Instant>,
     speech_end: Option<Instant>,
+    japanese: bool,
 }
 
 impl Segmenter {
+    pub fn set_language(&mut self, language: Option<&str>) {
+        self.japanese = language == Some("ja");
+    }
+
     pub fn push(
         &mut self,
         samples: &[f32],
@@ -182,6 +190,7 @@ impl Segmenter {
             self.audio.append(&mut self.preroll);
             self.segment += 1;
             self.last_preview = 0;
+            self.speech_start = Some(observed_at);
         }
         self.audio.extend_from_slice(samples);
         if speech {
@@ -195,11 +204,11 @@ impl Segmenter {
         const MAX_AUDIO: usize = 160_000;
         let short_pause_in_long_phrase =
             self.audio.len().saturating_sub(self.quiet) >= 128_000 && self.quiet >= TRAILING_PAD;
-        // Finalize before the next frame would cross the 10 s ASR window, including preroll.
-        if self.quiet >= 8_000
-            || short_pause_in_long_phrase
-            || self.audio.len() + samples.len() > MAX_AUDIO
-        {
+        // Extra context bridges Japanese clause pauses. Both modes keep the 10 s ASR limit.
+        let end_silence = if self.japanese { 16_896 } else { 8_000 };
+        let forced = self.quiet < end_silence
+            && (short_pause_in_long_phrase || self.audio.len() + samples.len() > MAX_AUDIO);
+        if self.quiet >= end_silence || forced {
             // Keep weak trailing consonants that the VAD may have classified as silence.
             self.audio.truncate(
                 self.audio
@@ -208,13 +217,16 @@ impl Segmenter {
             );
             let audio = std::mem::take(&mut self.audio);
             let voiced = std::mem::take(&mut self.voiced);
+            let speech_start = self.speech_start.take()?;
             let speech_end = self.speech_end.take()?;
             self.quiet = 0;
             return (voiced >= 2400).then_some(AudioJob {
                 segment: self.segment,
                 speech_ms: voiced as u64 / 16,
+                speech_start,
                 speech_end,
                 samples: audio,
+                forced,
             });
         }
         None
@@ -230,8 +242,10 @@ impl Segmenter {
         Some(AudioJob {
             segment: self.segment,
             speech_ms: self.voiced as u64 / 16,
+            speech_start: self.speech_start?,
             speech_end,
             samples: self.audio.clone(),
+            forced: false,
         })
     }
 }
@@ -239,6 +253,24 @@ impl Segmenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_detected_japanese_extends_the_pause_to_eleven_frames() {
+        for (language, expected_frames) in [(None, 6), (Some("en"), 6), (Some("ja"), 11)] {
+            let mut segmenter = Segmenter::default();
+            let now = Instant::now();
+            segmenter.set_language(language);
+            for _ in 0..2 {
+                assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+            }
+            for frame in 1..=expected_frames {
+                assert_eq!(
+                    segmenter.push(&[0.0; 1536], false, now).is_some(),
+                    frame == expected_frames
+                );
+            }
+        }
+    }
 
     fn voiced() -> Vec<f32> {
         vec![0.05; 1600]

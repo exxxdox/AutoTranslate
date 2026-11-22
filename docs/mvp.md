@@ -59,6 +59,8 @@ Rust 测试中的 `system_audio_reaches_chinese_subtitles` 会实际播放指定
 
 可选环境变量 `AUTOTRANSLATE_SMOKE_MODEL` 接受 `low`、`medium` 或 `high`，用同一段系统音频验证每档从转写到中文字幕的链路。测试通过仅表明链路能运行，识别质量和延迟需用实际影视对白比较。
 
+测试其他语种时，可用 `AUTOTRANSLATE_SMOKE_LANGUAGE` 指定语种代码，并用 `AUTOTRANSLATE_SMOKE_TEXT` 指定预期译文中的一段文字。输入音频需为 16 kHz 单声道 16 位 PCM WAV。
+
 浮层滚动显示最近三条字幕，新字幕从底部加入。同一语段的临时译文会随着 Qwen3-ASR 修订更新原有行，收尾后定稿。停止或超时后清屏。
 
 首版的 1–3 秒是普通对白定稿目标。在参考电脑上用实际影片验证字幕延迟、日语和韩语转译质量、拖动后的字幕恢复、耳机切换、多屏缩放与无边框全屏覆盖。

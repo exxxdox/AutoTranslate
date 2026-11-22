@@ -84,6 +84,143 @@ struct Text {
     value: String,
 }
 
+#[derive(Default)]
+struct JapaneseContinuation {
+    pending: Option<JapaneseTail>,
+}
+
+struct JapaneseTail {
+    job: Job<Text>,
+    speech_end: Instant,
+    deadline: Instant,
+}
+
+impl JapaneseContinuation {
+    fn take_ready(&mut self, session: u64, now: Instant) -> Option<Job<Text>> {
+        let pending = self.pending.as_ref()?;
+        if pending.job.session != session {
+            self.pending = None;
+        } else if now >= pending.deadline {
+            return self
+                .pending
+                .take()
+                .and_then(|tail| finish_japanese(tail.job));
+        }
+        None
+    }
+
+    fn accept(
+        &mut self,
+        mut job: Job<Text>,
+        forced: bool,
+        (speech_start, speech_end): (Instant, Instant),
+        now: Instant,
+        mut send: impl FnMut(Job<Text>),
+    ) {
+        if let Some(expired) = self.take_ready(job.session, now) {
+            send(expired);
+        }
+        let japanese = job.data.language == "ja";
+        if let Some(pending) = &self.pending {
+            // Use audio timestamps, since adjacent queued recognitions can arrive in a burst.
+            if japanese
+                && job.segment == pending.job.segment + 1
+                && speech_start.saturating_duration_since(pending.speech_end)
+                    <= Duration::from_millis(1500)
+            {
+                // An unfinished sentence keeps its row. A bare connector prefixes a new one.
+                job.data.value = format!(
+                    "{}、{}",
+                    trim_japanese_punctuation(&pending.job.data.value),
+                    job.data.value
+                );
+                if pending.job.clock.is_some() {
+                    job.segment = pending.job.segment;
+                }
+                if let Some(clock) = job.clock.take() {
+                    let previous = self.pending.take().and_then(|tail| tail.job.clock);
+                    job.clock = Some(match previous {
+                        Some(previous) => clock.joining(previous),
+                        None => clock,
+                    });
+                }
+                if let Some(job) = finish_japanese(job) {
+                    send(job);
+                }
+                return;
+            }
+            if let Some(previous) = self
+                .pending
+                .take()
+                .and_then(|tail| finish_japanese(tail.job))
+            {
+                send(previous);
+            }
+        }
+        if !japanese {
+            send(job);
+            return;
+        }
+        // Hold clearly unfinished forced cuts and dangling conjunctions for one more window.
+        let complete_end = japanese_subtitle_end(&job.data.value);
+        let connective = complete_end < job.data.value.len();
+        let incomplete = forced
+            && ["ために", "ので", "にもかかわらず", "であれば"]
+                .iter()
+                .any(|suffix| trim_japanese_punctuation(&job.data.value).ends_with(suffix));
+        if job.clock.is_some() && (connective || incomplete) {
+            if connective && complete_end > 0 {
+                let suffix = job.data.value.split_off(complete_end);
+                let next = Job {
+                    session: job.session,
+                    segment: job.segment,
+                    revision: 0,
+                    draft_deadline: None,
+                    clock: None,
+                    data: Text {
+                        language: "ja".into(),
+                        value: suffix.trim_start().to_owned(),
+                    },
+                };
+                // Release the complete prefix without waiting on a connector.
+                send(job);
+                job = next;
+            }
+            self.pending = Some(JapaneseTail {
+                job,
+                speech_end,
+                deadline: now + Duration::from_secs(4),
+            });
+        } else if let Some(job) = finish_japanese(job) {
+            send(job);
+        }
+    }
+}
+
+fn finish_japanese(mut job: Job<Text>) -> Option<Job<Text>> {
+    job.data
+        .value
+        .truncate(japanese_subtitle_end(&job.data.value));
+    (!job.data.value.is_empty()).then_some(job)
+}
+
+fn trim_japanese_punctuation(text: &str) -> &str {
+    text.trim_end_matches(|c: char| c.is_whitespace() || "。！？、!?.,，".contains(c))
+}
+
+fn japanese_subtitle_end(text: &str) -> usize {
+    let body = trim_japanese_punctuation(text);
+    let start = body.rfind(['。', '！', '？', '!', '?']).map_or(0, |index| {
+        index + body[index..].chars().next().unwrap().len_utf8()
+    });
+    // A bare conjunction at the end of a decode is not a subtitle on its own.
+    if matches!(body[start..].trim(), "しかし" | "ただし" | "ところが") {
+        text[..start].trim_end().len()
+    } else {
+        text.len()
+    }
+}
+
 enum Output {
     Text(Job<String>),
     DetectedLanguage { session: u64, language: String },
@@ -136,7 +273,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
 
     let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(32);
     let (output_tx, output_rx) = mpsc::channel::<Output>();
-    let asr_jobs = Mutex::new(Queue::<Job<Vec<f32>>>::new(QUEUE_CAPACITY));
+    let asr_jobs = Mutex::new(Queue::<Job<AudioJob>>::new(QUEUE_CAPACITY));
     let translation_jobs = Mutex::new(Queue::<Job<Text>>::new(QUEUE_CAPACITY));
     let capture_generation = AtomicU64::new(0);
     let mut active_session = session.load(Relaxed);
@@ -212,6 +349,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                         && generation == capture_generation.load(Relaxed)
                         && detected_session == session.load(Relaxed) =>
                     {
+                        segmenter.set_language(Some(&language));
                         emit(Event::DetectedLanguage(Some(language)));
                     }
                     Output::Warning(code) => emit(Event::Running(
@@ -317,32 +455,26 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 let speech = speech_gate.update(frame, vad.probabilities());
                 let final_audio = segmenter.push(frame, speech, packet.timestamp);
                 let is_final = final_audio.is_some();
-                if let Some(AudioJob {
-                    segment,
-                    speech_ms,
-                    speech_end,
-                    samples,
-                }) = final_audio.or_else(|| segmenter.preview())
-                {
+                if let Some(audio) = final_audio.or_else(|| segmenter.preview()) {
                     // Drafts have a freshness budget. Finals can wait for the bounded queue to drain.
-                    let budget = Duration::from_secs(6 + (samples.len() / 16_000) as u64);
+                    let budget = Duration::from_secs(6 + (audio.samples.len() / 16_000) as u64);
                     enqueue(
                         &asr_jobs,
                         Job {
                             session: active_session,
-                            segment,
+                            segment: audio.segment,
                             revision: 0,
                             draft_deadline: (!is_final).then_some(packet.timestamp + budget),
                             clock: is_final.then(|| {
                                 SegmentClock::new(
                                     active_session,
-                                    segment,
-                                    speech_ms,
-                                    speech_end,
+                                    audio.segment,
+                                    audio.speech_ms,
+                                    audio.speech_end,
                                     Instant::now(),
                                 )
                             }),
-                            data: samples,
+                            data: audio,
                         },
                     );
                 }
@@ -394,7 +526,7 @@ fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) {
 fn recognize(
     mut engine: Asr,
     (worker, models, model, mut backend): (&Path, &Path, AsrModel, Backend),
-    jobs: &Mutex<Queue<Job<Vec<f32>>>>,
+    jobs: &Mutex<Queue<Job<AudioJob>>>,
     translation: &Mutex<Queue<Job<Text>>>,
     stop: &AtomicBool,
     session: &AtomicU64,
@@ -403,7 +535,16 @@ fn recognize(
     let mut revision = 0;
     let mut last_detection = None::<(u64, String)>;
     let mut last_draft = None::<(u64, u64, Text)>;
+    let mut continuation = JapaneseContinuation::default();
     while !stop.load(Relaxed) {
+        let mut send_text = |mut job: Job<Text>| {
+            revision += 1;
+            job.revision = revision;
+            enqueue(translation, job);
+        };
+        if let Some(ready) = continuation.take_ready(session.load(Relaxed), Instant::now()) {
+            send_text(ready);
+        }
         let Some(mut job) = jobs.lock().unwrap().pop() else {
             thread::sleep(TICK);
             continue;
@@ -454,7 +595,6 @@ fn recognize(
                     return;
                 }
             }
-            revision += 1;
             let text = Text {
                 language,
                 value: value.to_owned(),
@@ -471,12 +611,11 @@ fn recognize(
             if let Some(clock) = &mut final_clock {
                 clock.recognized(decode_start, Instant::now());
             }
-            enqueue(
-                translation,
+            continuation.accept(
                 Job {
                     session: job.session,
                     segment: job.segment,
-                    revision,
+                    revision: 0,
                     draft_deadline: (!finalized).then(|| {
                         job.draft_deadline
                             .unwrap_or(decode_start + Duration::from_secs(4))
@@ -484,9 +623,13 @@ fn recognize(
                     clock: final_clock,
                     data: text,
                 },
+                job.data.forced,
+                (job.data.speech_start, job.data.speech_end),
+                Instant::now(),
+                &mut send_text,
             );
         };
-        let mut result = engine.decode(&job.data, stop, |draft| publish(draft, false));
+        let mut result = engine.decode(&job.data.samples, stop, |draft| publish(draft, false));
         if result.is_err() && backend == Backend::Gpu && !stop.load(Relaxed) {
             // Release GPU resources before attempting to restart on CPU.
             drop(engine);
@@ -498,7 +641,7 @@ fn recognize(
                     if !job.live(session) {
                         continue;
                     }
-                    result = engine.decode(&job.data, stop, |draft| publish(draft, false));
+                    result = engine.decode(&job.data.samples, stop, |draft| publish(draft, false));
                 }
                 Err(error) => {
                     let _ = output.send(Output::Failed(error));
@@ -591,6 +734,178 @@ mod tests {
     use super::*;
     use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
+    fn recognized_job(
+        session: u64,
+        segment: u64,
+        language: &str,
+        value: &str,
+        final_result: bool,
+        now: Instant,
+    ) -> Job<Text> {
+        Job {
+            session,
+            segment,
+            revision: 0,
+            draft_deadline: (!final_result).then_some(now + Duration::from_secs(1)),
+            clock: final_result.then(|| SegmentClock::new(session, segment, 800, now, now)),
+            data: Text {
+                language: language.into(),
+                value: value.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn japanese_forced_break_joins_the_next_draft_and_final_on_the_original_row() {
+        let now = Instant::now();
+        let mut continuation = JapaneseContinuation::default();
+        let mut jobs = Vec::new();
+        continuation.accept(
+            recognized_job(1, 4, "ja", "守り抜くがために。", true, now),
+            true,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        assert!(jobs.is_empty());
+        continuation.accept(
+            recognized_job(1, 5, "ja", "数百年も。", false, now),
+            false,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        continuation.accept(
+            recognized_job(1, 5, "ja", "数百年も続いた。", true, now),
+            false,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].data.value, "守り抜くがために、数百年も。");
+        assert_eq!(jobs[1].data.value, "守り抜くがために、数百年も続いた。");
+        assert!(jobs.iter().all(|job| job.segment == 4));
+        assert!(jobs[0].clock.is_none());
+        assert!(jobs[1].clock.is_some());
+    }
+
+    #[test]
+    fn japanese_continuation_expires_or_flushes_on_a_different_language() {
+        let now = Instant::now();
+        let mut continuation = JapaneseContinuation::default();
+        let mut jobs = Vec::new();
+        let previous = || recognized_job(1, 4, "ja", "守るために。", true, now);
+        continuation.accept(previous(), true, (now, now), now, |job| jobs.push(job));
+        assert!(continuation.take_ready(1, now).is_none());
+        let expired = continuation
+            .take_ready(1, now + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(expired.data.value, "守るために。");
+
+        continuation.accept(previous(), true, (now, now), now, |job| jobs.push(job));
+        continuation.accept(
+            recognized_job(1, 5, "en", "Hello.", true, now),
+            false,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        assert_eq!(
+            jobs.iter().map(|job| job.segment).collect::<Vec<_>>(),
+            [4, 5]
+        );
+        assert_eq!(jobs[1].data.value, "Hello.");
+
+        continuation.accept(previous(), true, (now, now), now, |_| {
+            panic!("unexpected early final")
+        });
+        assert!(
+            continuation
+                .take_ready(2, now + Duration::from_secs(5))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn japanese_trailing_connector_does_not_become_a_final_subtitle() {
+        let now = Instant::now();
+        let mut continuation = JapaneseContinuation::default();
+        let mut jobs = Vec::new();
+        continuation.accept(
+            recognized_job(1, 4, "ja", "渡すわけにはまいらん。しかし。", true, now),
+            false,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].data.value, "渡すわけにはまいらん。");
+        assert!(
+            continuation
+                .take_ready(1, now + Duration::from_secs(5))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn japanese_connector_after_a_complete_sentence_prefixes_the_next_row() {
+        let now = Instant::now();
+        let mut continuation = JapaneseContinuation::default();
+        let mut jobs = Vec::new();
+        continuation.accept(
+            recognized_job(1, 4, "ja", "渡せない。しかし。", true, now),
+            false,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        continuation.accept(
+            recognized_job(1, 5, "ja", "考えている。", true, now),
+            false,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        assert_eq!(
+            jobs.iter().map(|job| job.segment).collect::<Vec<_>>(),
+            [4, 5]
+        );
+        assert_eq!(jobs[0].data.value, "渡せない。");
+        assert_eq!(jobs[1].data.value, "しかし、考えている。");
+    }
+
+    #[test]
+    fn japanese_connector_keeps_its_words_only_with_nearby_speech() {
+        let now = Instant::now();
+        for (gap, expected) in [(500, vec!["しかし、続いた。"]), (2500, vec!["続いた。"])]
+        {
+            let mut continuation = JapaneseContinuation::default();
+            let mut jobs = Vec::new();
+            continuation.accept(
+                recognized_job(1, 4, "ja", "しかし。", true, now),
+                false,
+                (now, now),
+                now,
+                |job| jobs.push(job),
+            );
+            let speech_start = now + Duration::from_millis(gap);
+            continuation.accept(
+                recognized_job(1, 5, "ja", "続いた。", true, speech_start),
+                false,
+                (speech_start, speech_start),
+                now,
+                |job| jobs.push(job),
+            );
+            assert_eq!(
+                jobs.iter()
+                    .map(|job| job.data.value.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn a_sixteen_segment_backlog_keeps_every_final_live_in_order() {
         let jobs = Mutex::new(Queue::new(QUEUE_CAPACITY));
@@ -649,7 +964,7 @@ mod tests {
             .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32_768.0)
             .collect();
         // Keep the endpoint active long enough for the last speech segment to reach its VAD close.
-        samples.resize(samples.len() + 16_000, 0.0);
+        samples.resize(samples.len() + 32_000, 0.0);
         let result = (|| -> Result<(), wasapi::WasapiError> {
             wasapi::initialize_mta().ok()?;
             let enumerator = DeviceEnumerator::new()?;
@@ -692,7 +1007,11 @@ mod tests {
     fn system_audio_reaches_chinese_subtitles() {
         let model_dir = std::env::var_os("AUTOTRANSLATE_SMOKE_MODELS").expect("model directory");
         let worker = std::env::var_os("AUTOTRANSLATE_SMOKE_WORKER").expect("worker executable");
-        let fixture = std::env::var_os("AUTOTRANSLATE_SMOKE_WAV").expect("JFK WAV fixture");
+        let fixture = std::env::var_os("AUTOTRANSLATE_SMOKE_WAV").expect("16 kHz mono WAV fixture");
+        let expected_language =
+            std::env::var("AUTOTRANSLATE_SMOKE_LANGUAGE").unwrap_or_else(|_| "en".into());
+        let expected_text =
+            std::env::var("AUTOTRANSLATE_SMOKE_TEXT").unwrap_or_else(|_| "国".into());
         let asr_model = std::env::var("AUTOTRANSLATE_SMOKE_MODEL")
             .ok()
             .map(|preset| {
@@ -739,16 +1058,18 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(500));
                 let played = scope.spawn(|| play_fixture(Path::new(&fixture)));
-                let deadline = Instant::now() + Duration::from_secs(25);
+                let deadline = Instant::now() + Duration::from_secs(60);
                 let mut chinese = false;
-                let mut detected_english = false;
+                let mut detected = false;
                 let mut streamed = false;
                 while let Ok(event) =
                     receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 {
                     match event {
-                        Event::DetectedLanguage(Some(language)) if language == "en" => {
-                            detected_english = true
+                        Event::DetectedLanguage(Some(language))
+                            if language == expected_language =>
+                        {
+                            detected = true
                         }
                         Event::Subtitle(subtitle, None) if subtitle.stage == "draft" => {
                             streamed |= !subtitle.text.trim().is_empty();
@@ -771,7 +1092,7 @@ mod tests {
                                 "Final subtitle: {} characters",
                                 subtitle.text.chars().count()
                             );
-                            if subtitle.text.contains('国') {
+                            if subtitle.text.contains(&expected_text) {
                                 chinese = true;
                                 break;
                             }
@@ -791,10 +1112,10 @@ mod tests {
                     }
                 }
                 played.join().unwrap()?;
-                (chinese && detected_english && streamed)
+                (chinese && detected && streamed)
                     .then_some(())
                     .ok_or_else(|| {
-                        "Expected detected English plus draft and final Chinese subtitles".into()
+                        "Expected the source language plus draft and final Chinese subtitles".into()
                     })
             })();
             stop.store(true, Relaxed);
