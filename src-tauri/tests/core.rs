@@ -132,7 +132,7 @@ fn no_final_job_is_created_before_the_silence_boundary() {
     assert_eq!(job.segment, 1);
     assert_eq!(job.speech_end, speech_end);
     assert_eq!(job.speech_ms, 2500);
-    assert_eq!(job.samples.len(), 26 * 1600);
+    assert_eq!(job.samples.len(), 27 * 1600);
 }
 
 #[test]

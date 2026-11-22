@@ -101,12 +101,12 @@ impl<T> Queue<T> {
     }
 }
 
-// Starting a phrase needs two consecutive high-probability frames; keeping it needs a lower
-// one. Near-silent frames never count, so music-only passages do not open segments.
+// Starting a phrase needs two consecutive high-probability frames; keeping it needs a lower one.
 const START_SPEECH: f32 = 0.5;
-const KEEP_SPEECH: f32 = 0.35;
-const SILENT_RMS: f32 = 0.001;
+const KEEP_SPEECH: f32 = 0.30;
+const SILENT_RMS: f32 = 0.0005;
 const START_FRAMES: u8 = 2;
+const RELEASE_FRAMES: u8 = 5;
 
 #[derive(Default)]
 pub struct SpeechGate {
@@ -116,12 +116,18 @@ pub struct SpeechGate {
 
 impl SpeechGate {
     pub fn update(&mut self, samples: &[f32], probabilities: &[f32]) -> bool {
-        let audible = samples.iter().map(|sample| sample * sample).sum::<f32>()
-            >= SILENT_RMS * SILENT_RMS * samples.len() as f32;
+        let audible = !samples.is_empty()
+            && samples.iter().map(|sample| sample * sample).sum::<f32>()
+                >= SILENT_RMS * SILENT_RMS * samples.len() as f32;
         let recent = || probabilities.iter().rev().take(3).copied();
         if self.speaking {
-            self.speaking = audible && recent().any(|value| value >= KEEP_SPEECH);
-            self.streak = 0;
+            let voiced = audible && recent().any(|value| value >= KEEP_SPEECH);
+            self.streak = if voiced { 0 } else { self.streak + 1 };
+            // Brief dropouts keep the lower threshold without counting silence as speech.
+            if self.streak == RELEASE_FRAMES {
+                self.reset();
+            }
+            return voiced;
         } else if audible && recent().any(|value| value >= START_SPEECH) {
             self.streak += 1;
             if self.streak >= START_FRAMES {
@@ -185,13 +191,20 @@ impl Segmenter {
         } else {
             self.quiet += samples.len();
         }
-        // 10 s stays under the 550 KB sidecar request limit after Base64 encoding.
-        if self.quiet >= 8_000 || self.audio.len() >= 160_000 {
-            // Retain a short trailing pad rather than repeatedly decoding the full silence.
+        const TRAILING_PAD: usize = 3_200;
+        const MAX_AUDIO: usize = 160_000;
+        let short_pause_in_long_phrase =
+            self.audio.len().saturating_sub(self.quiet) >= 128_000 && self.quiet >= TRAILING_PAD;
+        // Finalize before the next frame would cross the 10 s ASR window, including preroll.
+        if self.quiet >= 8_000
+            || short_pause_in_long_phrase
+            || self.audio.len() + samples.len() > MAX_AUDIO
+        {
+            // Keep weak trailing consonants that the VAD may have classified as silence.
             self.audio.truncate(
                 self.audio
                     .len()
-                    .saturating_sub(self.quiet.saturating_sub(1600)),
+                    .saturating_sub(self.quiet.saturating_sub(TRAILING_PAD)),
             );
             let audio = std::mem::take(&mut self.audio);
             let voiced = std::mem::take(&mut self.voiced);
@@ -252,9 +265,32 @@ mod tests {
     }
 
     #[test]
+    fn quiet_speech_resumes_after_a_brief_vad_dropout() {
+        let mut gate = SpeechGate::default();
+        assert!(!gate.update(&voiced(), &[0.7]));
+        assert!(gate.update(&voiced(), &[0.7]));
+        assert!(!gate.update(&silent(), &[0.1]));
+        assert!(!gate.update(&silent(), &[0.1]));
+        assert!(gate.update(&[0.0008; 1536], &[0.32]));
+    }
+
+    #[test]
+    fn silence_requires_a_new_onset_after_a_pause() {
+        let mut gate = SpeechGate::default();
+        assert!(!gate.update(&voiced(), &[0.7]));
+        assert!(gate.update(&voiced(), &[0.7]));
+        for _ in 0..6 {
+            assert!(!gate.update(&silent(), &[0.9]));
+        }
+        assert!(!gate.update(&voiced(), &[0.4]));
+        assert!(!gate.update(&voiced(), &[0.7]));
+        assert!(gate.update(&voiced(), &[0.7]));
+    }
+
+    #[test]
     fn near_silence_never_starts_speech() {
         let mut gate = SpeechGate::default();
-        let near_silence = vec![0.0005; 1600];
+        let near_silence = vec![0.0001; 1600];
         assert!(!gate.update(&near_silence, &[0.9]));
         assert!(!gate.update(&near_silence, &[0.9]));
     }
@@ -286,8 +322,37 @@ mod tests {
             job = segmenter.push(&silent(), false, Instant::now());
         }
         let job = job.expect("segment closes after 500 ms of silence");
-        assert_eq!(job.samples.len(), 9600);
+        assert_eq!(job.samples.len(), 11_200);
         assert!(job.samples[..4800].iter().all(|sample| *sample == 0.25));
+    }
+
+    #[test]
+    fn long_segments_use_a_short_pause_before_the_limit() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..84 {
+            assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        }
+        for _ in 0..2 {
+            assert!(segmenter.push(&[0.0; 1536], false, now).is_none());
+        }
+        let job = segmenter.push(&[0.0; 1536], false, now).unwrap();
+        assert_eq!(job.speech_ms, 8064);
+        assert_eq!(job.samples.len(), 84 * 1536 + 3200);
+    }
+
+    #[test]
+    fn misaligned_preroll_stays_within_the_asr_window() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..4 {
+            assert!(segmenter.push(&[0.0; 1536], false, now).is_none());
+        }
+        for _ in 0..100 {
+            assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        }
+        let job = segmenter.push(&[0.05; 1536], true, now).unwrap();
+        assert_eq!(job.samples.len(), 4800 + 101 * 1536);
     }
 
     #[test]

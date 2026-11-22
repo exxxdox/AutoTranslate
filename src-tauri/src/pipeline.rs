@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
 
 const TICK: Duration = Duration::from_millis(25);
-const FRAME: usize = 1600;
+// Three complete Silero windows keep the gate's probabilities on the current audio frame.
+const FRAME: usize = 3 * 512;
 const QUEUE_CAPACITY: usize = 16;
 const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
 /// Qwen3-ASR languages that have a bundled Argos route (Filipino and Macedonian are excluded).
@@ -198,7 +199,8 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         let mut generation = 0;
         let mut visible_segment = 0;
         let mut combined = Vec::new();
-        let mut recent_audio = Vec::<f32>::new();
+        let mut recent_audio = Vec::with_capacity(FRAME * 5);
+        let mut vad_audio = Vec::with_capacity(FRAME * 4);
         let mut result = Ok(());
         while !stop.load(Relaxed) {
             let mut reset = generation != capture_generation.load(Relaxed);
@@ -306,7 +308,10 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 if recent_audio.len() > FRAME * 4 {
                     recent_audio.drain(..FRAME);
                 }
-                if vad.detect_speech(&recent_audio).is_err() {
+                let gain = vad_gain(&recent_audio);
+                vad_audio.clear();
+                vad_audio.extend(recent_audio.iter().map(|sample| sample * gain));
+                if vad.detect_speech(&vad_audio).is_err() {
                     result = Err("asr_failed");
                     break;
                 }
@@ -352,6 +357,14 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         stop.store(true, Relaxed);
         result
     })
+}
+
+fn vad_gain(samples: &[f32]) -> f32 {
+    // Lift quiet playback for VAD while preserving original PCM for recognition.
+    let peak = samples
+        .iter()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    0.25 / peak.clamp(0.0625, 0.25)
 }
 
 fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) {
