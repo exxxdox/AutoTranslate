@@ -149,6 +149,19 @@ body[data-view='settings'] {
 .model-state:is([data-state='modelPartial'], [data-state='downloading']) { color: #ffd792; }
 .button.model-action { flex-shrink: 0; min-height: 1.625rem; padding: 0.15rem 0.375rem; font-size: 0.75rem; }
 
+.cleanup-dialog { margin: auto; width: min(30rem, calc(100% - 2rem)); padding: 1rem; }
+.cleanup-dialog::backdrop { background: #0a0c14b8; }
+.cleanup-list {
+  max-block-size: 35vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border-block: 1px solid var(--line);
+}
+.cleanup-list li { padding-block: 0.375rem; }
+.cleanup-list li + li { border-block-start: 1px solid var(--line); }
+.button.cleanup-delete { background: #61313c; border-color: #b76f78; }
+.button.cleanup-delete:hover { background: #773943; }
+
 .muted, .status { color: var(--muted); }
 .status[data-state='starting'] { color: #ffd792; }
 .status[data-state='running'] { color: var(--accent); }

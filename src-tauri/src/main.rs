@@ -12,6 +12,7 @@ use asr::{Acceleration, AsrModel, Backend};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -114,6 +115,21 @@ struct ModelStatus {
     ready: bool,
     installed: usize,
     total: usize,
+}
+
+const MODEL_MANIFEST: &str = include_str!("../../sidecar/model-sources.json");
+
+#[derive(Deserialize)]
+struct ModelAsset {
+    file: String,
+    tier: Option<String>,
+    runtime: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UnusedModel {
+    file: String,
+    bytes: u64,
 }
 
 #[tauri::command]
@@ -263,6 +279,110 @@ async fn get_model_status(
     })
     .await
     .map_err(|_| "model_status_failed")?
+}
+
+fn unused_model_files(
+    root: &Path,
+    model: AsrModel,
+    acceleration: Acceleration,
+) -> Result<Vec<UnusedModel>, &'static str> {
+    // Junctions can redirect an otherwise regular filename outside the model directory.
+    const REPARSE_POINT: u32 = 0x400;
+    for directory in root.ancestors() {
+        match fs::symlink_metadata(directory) {
+            Ok(metadata)
+                if metadata.is_dir() && metadata.file_attributes() & REPARSE_POINT == 0 => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && directory == root => {
+                return Ok(Vec::new());
+            }
+            _ => return Err("model_cleanup_failed"),
+        }
+    }
+    let assets: Vec<ModelAsset> =
+        serde_json::from_str(MODEL_MANIFEST).map_err(|_| "model_cleanup_failed")?;
+    let mut files = Vec::new();
+    for asset in assets {
+        let unused = asset.tier.as_deref().is_some_and(|tier| tier != model.id())
+            || (acceleration == Acceleration::Cpu && asset.runtime.as_deref() == Some("gpu"));
+        if !unused {
+            continue;
+        }
+        if Path::new(&asset.file)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(&asset.file)
+        {
+            return Err("model_cleanup_failed");
+        }
+        match fs::symlink_metadata(root.join(&asset.file)) {
+            Ok(metadata)
+                if metadata.is_file() && metadata.file_attributes() & REPARSE_POINT == 0 =>
+            {
+                files.push(UnusedModel {
+                    file: asset.file,
+                    bytes: metadata.len(),
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("model_cleanup_failed"),
+        }
+    }
+    Ok(files)
+}
+
+fn clean_model_files(
+    root: &Path,
+    model: AsrModel,
+    acceleration: Acceleration,
+    confirmed: &[String],
+) -> Result<usize, &'static str> {
+    let files = unused_model_files(root, model, acceleration)?;
+    if !files.iter().map(|item| &item.file).eq(confirmed) {
+        return Err("model_cleanup_changed");
+    }
+    for item in &files {
+        fs::remove_file(root.join(&item.file)).map_err(|_| "model_cleanup_failed")?;
+    }
+    Ok(files.len())
+}
+
+#[tauri::command]
+async fn get_unused_models(app: AppHandle) -> Result<Vec<UnusedModel>, &'static str> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Application>();
+        let control = state.control.lock().unwrap();
+        if control.run.is_some() || state.preparing_models.load(Relaxed) {
+            return Err("pipeline_busy");
+        }
+        unused_model_files(
+            &state.default_model_directory,
+            control.settings.asr_model,
+            control.settings.acceleration,
+        )
+    })
+    .await
+    .map_err(|_| "model_cleanup_failed")?
+}
+
+#[tauri::command]
+async fn clean_unused_models(app: AppHandle, files: Vec<String>) -> Result<usize, &'static str> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Application>();
+        // Keep the current preset and the idle/download state stable until deletion finishes.
+        let control = state.control.lock().unwrap();
+        if control.run.is_some() || state.preparing_models.load(Relaxed) {
+            return Err("pipeline_busy");
+        }
+        clean_model_files(
+            &state.default_model_directory,
+            control.settings.asr_model,
+            control.settings.acceleration,
+            &files,
+        )
+    })
+    .await
+    .map_err(|_| "model_cleanup_failed")?
 }
 
 #[tauri::command]
@@ -603,6 +723,8 @@ fn main() {
             list_monitors,
             model_directory,
             get_model_status,
+            get_unused_models,
+            clean_unused_models,
             prepare_models,
             get_status,
             get_subtitle,
@@ -696,6 +818,81 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn cleanup_only_removes_confirmed_inactive_model_files() {
+        use super::{Acceleration, AsrModel, clean_model_files, unused_model_files};
+        use std::fs;
+        use std::path::Path;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(format!("tmp/unused-models-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        let active = "Qwen3-ASR-0.6B-Q8_0.gguf";
+        let inactive = "Qwen3-ASR-0.6B-BF16.gguf";
+        let projector = "mmproj-Qwen3-ASR-0.6B-BF16.gguf";
+        let gpu = "llama-b12606-bin-win-vulkan-x64.zip";
+        let preserved = [
+            active,
+            "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+            "llama-b12606-bin-win-cpu-x64.zip",
+            "Hy-MT2-1.8B-Q4_K_M.gguf",
+            "ggml-silero-v6.2.0.bin",
+            "my-audio.gguf",
+        ];
+        for name in preserved.into_iter().chain([inactive, projector, gpu]) {
+            fs::write(root.join(name), b"fixture").unwrap();
+        }
+        let non_regular = root.join("Qwen3-ASR-1.7B-Q8_0.gguf");
+        fs::create_dir(&non_regular).unwrap();
+        fs::write(non_regular.join("keep.txt"), b"fixture").unwrap();
+
+        let files = unused_model_files(&root, AsrModel::Low, Acceleration::Cpu).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|item| item.file.as_str())
+                .collect::<Vec<_>>(),
+            [inactive, projector, gpu]
+        );
+        assert!(files.iter().all(|item| item.bytes == 7));
+        let confirmed: Vec<_> = files.into_iter().map(|item| item.file).collect();
+
+        assert_eq!(
+            clean_model_files(&root, AsrModel::Medium, Acceleration::Cpu, &confirmed),
+            Err("model_cleanup_changed")
+        );
+        assert_eq!(
+            clean_model_files(&root, AsrModel::Low, Acceleration::Auto, &confirmed),
+            Err("model_cleanup_changed")
+        );
+        assert!(root.join(inactive).exists() && root.join(gpu).exists());
+
+        assert_eq!(
+            clean_model_files(&root, AsrModel::Low, Acceleration::Cpu, &confirmed),
+            Ok(3)
+        );
+        for name in preserved {
+            assert!(root.join(name).is_file());
+            fs::remove_file(root.join(name)).unwrap();
+        }
+        assert!(
+            [inactive, projector, gpu]
+                .iter()
+                .all(|name| !root.join(name).exists())
+        );
+        assert!(non_regular.join("keep.txt").is_file());
+        fs::remove_file(non_regular.join("keep.txt")).unwrap();
+        fs::remove_dir(non_regular).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn status_distinguishes_detection_from_languages_supported_for_subtitles() {
         let mut status = super::Status::default();
         let idle = serde_json::to_value(&status).unwrap();
@@ -723,8 +920,7 @@ mod tests {
 
     #[test]
     fn saved_recognizer_presets_match_the_download_manifest() {
-        let manifest: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../../sidecar/model-sources.json")).unwrap();
+        let manifest: Vec<serde_json::Value> = serde_json::from_str(super::MODEL_MANIFEST).unwrap();
         for preset in ["low", "medium", "high"] {
             let settings: super::Settings =
                 serde_json::from_value(serde_json::json!({"asrModel": preset})).unwrap();

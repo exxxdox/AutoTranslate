@@ -7,6 +7,8 @@ import { defaults, modelDownloadState, modelGroups, setSubtitleStyle,
 import { formatSpeechLanguages, getLocale } from './presentation'
 import { applyTrace, emptyTrace, type PipelineConfig, type PipelineEvent } from './trace'
 
+type UnusedModelFile = { file: string; bytes: number }
+
 export async function renderSettings(root: HTMLElement, desktop: boolean) {
   document.body.dataset.view = 'settings'
   root.innerHTML = `
@@ -90,7 +92,12 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
                     aria-labelledby="${group}-label" hidden></progress>
                 </div>`).join('')}
             </div>
-            <p id="model-path" class="muted mt-2 truncate font-mono text-xs empty:hidden"></p>
+            <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <p id="model-path" class="muted min-w-0 flex-[1_1_10rem] truncate font-mono text-xs empty:hidden"></p>
+              <button id="cleanup-models" class="button model-action" type="button" aria-haspopup="dialog"
+                data-copy="cleanupModels"></button>
+            </div>
+            <p id="cleanup-status" class="muted mt-1 text-xs empty:hidden" role="status"></p>
           </section>
           <div class="settings-column">
             <section class="section audio-section" aria-labelledby="device-title">
@@ -137,12 +144,25 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
         </div>
       </main>
       ${dashboardMarkup}
+      <dialog id="cleanup-dialog" class="section cleanup-dialog" aria-labelledby="cleanup-title" aria-describedby="cleanup-description">
+        <h2 id="cleanup-title" data-copy="cleanupModels"></h2>
+        <p id="cleanup-description" class="muted mt-1 text-sm" data-copy="cleanupConfirm"></p>
+        <ul id="cleanup-list" class="cleanup-list mt-3 text-xs"></ul>
+        <form method="dialog" class="mt-3 flex flex-wrap justify-end gap-2">
+          <button class="button" value="cancel" data-copy="cleanupCancel" autofocus></button>
+          <button class="button cleanup-delete" value="delete" data-copy="cleanupDelete"></button>
+        </form>
+      </dialog>
     </div>`
 
   const byId = <T extends HTMLElement>(id: string) => root.querySelector<T>(`#${id}`)!
   const language = byId<HTMLSelectElement>('locale')
   const device = byId<HTMLSelectElement>('device')
   const modelPath = byId('model-path')
+  const cleanupButton = byId<HTMLButtonElement>('cleanup-models')
+  const cleanupDialog = byId<HTMLDialogElement>('cleanup-dialog')
+  const cleanupList = byId('cleanup-list')
+  const cleanupStatus = byId('cleanup-status')
   const asrModel = byId<HTMLSelectElement>('asr-model')
   const fontSize = byId<HTMLInputElement>('font-size')
   const opacity = byId<HTMLInputElement>('opacity')
@@ -185,7 +205,8 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   let monitors: Option[] = []
   let locale = getLocale(settings.locale, navigator.language)
   let actionError: string | null = null
-  let pending: 'loading' | 'toggle' | 'refresh' | 'modelSelection' | ModelGroup | null = desktop ? 'loading' : null
+  let pending: 'loading' | 'toggle' | 'refresh' | 'modelSelection' | 'cleanup' | ModelGroup | null = desktop ? 'loading' : null
+  let cleanupCount: number | null = null
   let lastSave = Promise.resolve(true)
   let statusRevision = 0
   let timingRevision = 0
@@ -215,6 +236,10 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     toggle.textContent = message(active ? 'stop' : 'start')
     toggle.disabled = refresh.disabled = !desktop || pending !== null
     asrModel.disabled = acceleration.disabled = !desktop || pending !== null || active
+    cleanupButton.disabled = asrModel.disabled
+    cleanupStatus.textContent = cleanupCount === null ? '' : cleanupCount === 0
+      ? message('cleanupEmpty')
+      : message('cleanupDone').replace('{count}', new Intl.NumberFormat(locale).format(cleanupCount))
     for (const control of fixedInputs) control.disabled = pending === 'loading'
     renderModels(active)
     renderDashboard()
@@ -383,6 +408,36 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     }
   }
 
+  async function cleanUnusedModels() {
+    cleanupCount = null
+    renderStatus()
+    if (!(await lastSave || await saveSettings())) return
+    const candidates = await invoke<UnusedModelFile[]>('get_unused_models')
+    if (candidates.length === 0) {
+      cleanupCount = 0
+      return
+    }
+
+    const format = new Intl.NumberFormat(locale, { style: 'unit', unit: 'megabyte', maximumFractionDigits: 1 })
+    cleanupList.replaceChildren(...candidates.map(({ file, bytes }) => {
+      const item = document.createElement('li')
+      item.textContent = `${file} · ${format.format(bytes / 1_000_000)}`
+      return item
+    }))
+    // Escape closes the dialog without a submit value, so clear any previous confirmation.
+    cleanupDialog.returnValue = ''
+    cleanupDialog.showModal()
+    await new Promise<void>(resolve => cleanupDialog.addEventListener('close', () => resolve(), { once: true }))
+    if (cleanupDialog.returnValue !== 'delete') return
+
+    try {
+      cleanupCount = await invoke<number>('clean_unused_models', { files: candidates.map(({ file }) => file) })
+    } finally {
+      // Cleanup can fail after removing a file. Refresh statuses from disk either way.
+      await loadModels()
+    }
+  }
+
   showSettings.addEventListener('click', () => selectPage(false))
   showDashboard.addEventListener('click', () => selectPage(true))
   language.addEventListener('change', () => {
@@ -411,6 +466,9 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     await loadStatus()
   }))
   refresh.addEventListener('click', () => void run('refresh', loadOptions))
+  cleanupButton.addEventListener('click', () => {
+    void run('cleanup', cleanUnusedModels).then(() => cleanupButton.focus())
+  })
   for (const { group, button } of modelRows) {
     button.addEventListener('click', () => {
       modelProgress = null
