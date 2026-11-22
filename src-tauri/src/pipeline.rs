@@ -81,6 +81,9 @@ pub fn config() -> serde_json::Value {
         "previewIntervalMs": samples_to_ms(core::PREVIEW_INTERVAL),
         "longPhraseMs": samples_to_ms(core::LONG_PHRASE),
         "maxAudioMs": samples_to_ms(core::MAX_AUDIO),
+        "turnHoldMs": samples_to_ms(core::TURN_HOLD),
+        "turnThreshold": TURN_THRESHOLD,
+        "smartTurn": true,
         "queueCapacity": QUEUE_CAPACITY
     })
 }
@@ -116,6 +119,11 @@ pub enum TraceData {
         speech_ms: u64,
         cut: &'static str,
         pending: usize,
+    },
+    Turn {
+        segment: u64,
+        probability: f32,
+        accepted: bool,
     },
     Recognition {
         segment: u64,
@@ -576,10 +584,14 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 let probabilities = vad.probabilities();
                 let speech = speech_gate.update(frame, probabilities);
                 let mut turn_failed = false;
+                let mut turn_score = None;
                 let final_audio = match smart_turn.as_mut() {
                     Some(turn) => segmenter.push_gated(frame, speech, packet.timestamp, |audio| {
                         match turn.probability(audio, stop) {
-                            Ok(probability) => probability >= TURN_THRESHOLD,
+                            Ok(probability) => {
+                                turn_score = Some(probability);
+                                probability >= TURN_THRESHOLD
+                            }
                             Err(_) => {
                                 turn_failed = true;
                                 true
@@ -593,6 +605,16 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     smart_turn = None;
                     turn_warning = Some("smart_turn_unavailable");
                     let _ = loop_output.send(Output::Warning("smart_turn_unavailable"));
+                }
+                if let Some(probability) = turn_score {
+                    emit(Event::Trace(Trace {
+                        session: active_session,
+                        data: TraceData::Turn {
+                            segment: segmenter.segment_id(),
+                            probability,
+                            accepted: probability >= TURN_THRESHOLD,
+                        },
+                    }));
                 }
                 let now = Instant::now();
                 if last_audio_trace.is_none_or(|last| now.duration_since(last) >= TRACE_INTERVAL) {

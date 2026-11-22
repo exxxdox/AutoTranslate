@@ -8,7 +8,7 @@
 
 同一个可执行文件支持 `--prepare-models <模型根目录>`，`--asr-model` 可选 `low`、`medium` 或 `high`，默认低档。联网模式按 [模型清单](model-sources.json) 获取对应的 Qwen3-ASR 权重、音频投影器和缺少的共享文件，其中 Hy-MT2 权重由所有档位共用。传入 `--from-directory <模型文件目录>` 可离线导入。两种方式都校验 SHA-256，保留此前下载的档位。
 
-设置页用 `--model-status <模型根目录>` 查询每组已安装文件数，下载时用 `--prepare-models <模型根目录> --model-group <组名>` 指定单组。组名包括 `vad`、`recognition`、`runtime`、`gpuRuntime`、`liveTranslation` 和 `finalTranslation`。
+设置页用 `--model-status <模型根目录>` 查询每组已安装文件数，下载时用 `--prepare-models <模型根目录> --model-group <组名>` 指定单组。组名包括 `vad`、`smartTurn`、`recognition`、`runtime`、`gpuRuntime`、`liveTranslation` 和 `finalTranslation`。
 
 识别模式通过 `--qwen-asr <模型根目录>` 启动，使用与应用相同的档位和加速设置。工作进程启动已校验的本地 llama.cpp CPU 或 Vulkan 运行时，经回环接口接收生成 token，再将识别到的语言和迄今完整的转写作为 JSON Lines 返回给 Rust。旧 Whisper 文件不会被自动删除。
 

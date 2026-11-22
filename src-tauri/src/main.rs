@@ -441,7 +441,8 @@ async fn prepare_models(app: AppHandle, group: String) -> Result<String, &'stati
             && matches!(
                 (control.status.message, group.as_str()),
                 (Some("asr_model_missing"), "recognition")
-                    | (Some("vad_model_missing" | "smart_turn_unavailable"), "vad")
+                    | (Some("vad_model_missing"), "vad")
+                    | (Some("smart_turn_unavailable"), "smartTurn")
                     | (Some("qwen_runtime_missing"), "runtime" | "gpuRuntime")
                     | (Some("model_missing"), "runtime" | "liveTranslation" | "finalTranslation")
             )

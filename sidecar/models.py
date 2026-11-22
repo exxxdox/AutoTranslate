@@ -15,7 +15,7 @@ USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoTranslate/0.1'
 MAX_MODEL_SIZE = 1024 * 1024 * 1024
 MAX_GGUF_SIZE = 3 * MAX_MODEL_SIZE
 MANIFEST = Path(__file__).with_name('model-sources.json')
-MODEL_GROUPS = ('recognition', 'vad', 'runtime', 'gpuRuntime', 'liveTranslation', 'finalTranslation')
+MODEL_GROUPS = ('recognition', 'vad', 'smartTurn', 'runtime', 'gpuRuntime', 'liveTranslation', 'finalTranslation')
 
 
 def checksum(path):
@@ -126,6 +126,8 @@ def model_group(entry):
         return 'liveTranslation'
     if entry.get('role') == 'translation':
         return 'finalTranslation'
+    if entry.get('role') == 'turn':
+        return 'smartTurn'
     return 'vad'
 
 

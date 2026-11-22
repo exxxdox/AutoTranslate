@@ -7,7 +7,7 @@ const timingFields = ['speechMs', 'segmentationMs', 'asrQueueMs', 'asrMs',
   'translationQueueMs', 'translationMs', 'dispatchMs', 'endToDispatchMs'] as const satisfies readonly (keyof Timing)[]
 const usageFields = ['cpu', 'memory', 'vram'] as const
 const rules = ['vadFrame', 'vadThresholds', 'vadGate', 'vadRms', 'vadWorker', 'preRollAndPad', 'silenceCut',
-  'minimumAndPreview', 'longAndMax', 'queueLimit'] as const
+  'minimumAndPreview', 'longAndMax', 'smartTurnGate', 'queueLimit'] as const
 const cuts = { preview: 'cutPreview', silence: 'cutSilence', longPause: 'cutLongPause', limit: 'cutLimit' } as const
 const routes = { passthrough: 'routeDirect', argos: 'routeArgos', hyMt: 'routeHyMt' } as const
 const stageStates = { working: 'stepWorking', done: 'stepDone', empty: 'stepEmpty', error: 'stepError' } as const
@@ -109,7 +109,7 @@ export function bindDashboard(root: HTMLElement) {
     const ms = (duration: number) => `${number.format(duration)} ms`
     const fragment = (step: { segment: number; phase: 'draft' | 'final' }) =>
       `${t('fragment')} #${step.segment} · ${t(step.phase === 'draft' ? 'draftPhase' : 'finalPhase')}`
-    const { audio, segment, recognition, recognitionResult, translation, translationResult, dispatch } = trace
+    const { audio, segment, turn, recognition, recognitionResult, translation, translationResult, dispatch } = trace
     const live = status.state === 'running'
     const signal = live ? audio : undefined
     traceStatus.textContent = statusText
@@ -137,9 +137,12 @@ export function bindDashboard(root: HTMLElement) {
     })
     probability.value = signal?.probability ?? 0
     probabilityValue.textContent = signal ? `${number.format(signal.probability * 100)}%` : '—'
+    const turnState = turn
+      ? ` · ${t('smartTurnLive')} ${number.format(turn.probability * 100)}% ${t(turn.accepted ? 'turnAccepted' : 'turnHeld')}`
+      : ''
     vadLive.textContent = signal
-      ? `RMS ${number.format(signal.rms)} · ${t('vadGain')} ×${number.format(signal.gain)} · ${t('bufferedAudio')} ${ms(signal.bufferedMs)} · ${t('liveSilence')} ${ms(signal.silenceMs)} / ${ms(signal.endSilenceMs)}`
-      : t('noAudioSample')
+      ? `RMS ${number.format(signal.rms)} · ${t('vadGain')} ×${number.format(signal.gain)} · ${t('bufferedAudio')} ${ms(signal.bufferedMs)} · ${t('liveSilence')} ${ms(signal.silenceMs)} / ${ms(signal.endSilenceMs)}${turnState}`
+      : t('noAudioSample') + turnState
     cutDetail.textContent = segment
       ? `${fragment(segment)} · ${t(cuts[segment.cut])} · ${t('bufferedAudio')} ${ms(segment.audioMs)} · ${t('speechMs')} ${ms(segment.speechMs)} · ${t('queueDepth')} ${segment.pending}`
       : t('noCut')
@@ -153,7 +156,9 @@ export function bindDashboard(root: HTMLElement) {
         `${config.vadContextFrames} / ${config.vadThreads}`, `${ms(config.preRollMs)} / ${ms(config.trailingPadMs)}`,
         `${ms(config.endSilenceMs)} / ${ms(config.japaneseEndSilenceMs)}`,
         `${ms(config.minSpeechMs)} / ${ms(config.previewIntervalMs)}`,
-        `${ms(config.longPhraseMs)} / ${ms(config.maxAudioMs)}`, String(config.queueCapacity),
+        `${ms(config.longPhraseMs)} / ${ms(config.maxAudioMs)}`,
+        config.smartTurn ? `${ms(config.turnHoldMs)} / ${number.format(config.turnThreshold)}` : '—',
+        String(config.queueCapacity),
       ]
       rulesValues.forEach((node, index) => { node.textContent = parameters[index] })
     }

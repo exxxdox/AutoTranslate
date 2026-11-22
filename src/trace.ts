@@ -18,6 +18,9 @@ export type PipelineConfig = {
   previewIntervalMs: number
   longPhraseMs: number
   maxAudioMs: number
+  turnHoldMs: number
+  turnThreshold: number
+  smartTurn: boolean
   queueCapacity: number
 }
 
@@ -33,6 +36,7 @@ export type PipelineEvent = { session: number } & (
   | { kind: 'reset' }
   | { kind: 'audio'; rms: number; probability: number; gain: number; speech: boolean; bufferedMs: number; silenceMs: number; endSilenceMs: number }
   | ({ kind: 'segment'; audioMs: number; speechMs: number; cut: 'preview' | 'silence' | 'longPause' | 'limit'; pending: number } & Segment)
+  | { kind: 'turn'; segment: number; probability: number; accepted: boolean }
   | ({ kind: 'recognition' } & Inference)
   | ({ kind: 'translation'; route: 'passthrough' | 'argos' | 'hyMt' } & Inference)
   | ({ kind: 'dispatch' } & Segment)
@@ -44,6 +48,7 @@ export type Trace = {
   session: number
   audio?: Step<'audio'>
   segment?: Step<'segment'>
+  turn?: Step<'turn'>
   recognition?: Step<'recognition'>
   recognitionResult?: Step<'recognition'>
   translation?: Step<'translation'>

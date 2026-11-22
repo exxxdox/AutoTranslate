@@ -231,6 +231,10 @@ impl Segmenter {
         samples_to_ms(self.quiet)
     }
 
+    pub fn segment_id(&self) -> u64 {
+        self.segment
+    }
+
     pub fn push(
         &mut self,
         samples: &[f32],
