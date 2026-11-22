@@ -37,7 +37,7 @@ export const dashboardMarkup = `
       </ol>
     </section>
     <div class="dashboard-detail">
-      <section class="section grid content-start gap-2" aria-labelledby="vad-title">
+      <section class="section dashboard-vad grid content-start gap-2" aria-labelledby="vad-title" tabindex="0">
         <h2 id="vad-title" data-copy="vadDetails"></h2>
         <div class="vad-signal">
           <div class="flex justify-between gap-2 text-xs">
@@ -53,7 +53,7 @@ export const dashboardMarkup = `
           ${rules.map(key => `<div><dt class="muted" data-copy="${key}"></dt><dd id="rule-${key}" class="tabular-nums">—</dd></div>`).join('')}
         </dl>
       </section>
-      <div class="grid content-start gap-2.5">
+      <div class="dashboard-results grid content-start gap-2.5">
         ${(['recognition', 'translation'] as const).map(key => `<section class="section result-panel" aria-labelledby="result-${key}-title">
           <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
             <h2 id="result-${key}-title" data-copy="${key === 'recognition' ? 'sourceResult' : 'translationResult'}"></h2>
@@ -62,20 +62,20 @@ export const dashboardMarkup = `
           <p id="result-${key}-model" class="muted text-xs"></p>
           <div id="result-${key}-text" class="result-text" tabindex="0" role="region" aria-labelledby="result-${key}-title"></div>
         </section>`).join('')}
-        <section class="section timing-section" aria-labelledby="timing-title">
-          <div class="flex flex-wrap items-baseline justify-between gap-x-2">
-            <h2 id="timing-title" data-copy="timing"></h2><p id="timing-segment" class="muted text-xs"></p>
-          </div>
-          <p id="timing-empty" class="muted text-xs leading-relaxed" data-copy="timingEmpty"></p>
-          <dl id="timing" class="grid grid-cols-2 gap-1.5 text-xs sm:grid-cols-4" hidden>
-            ${timingFields.map(key => `<div>
-              <dt class="muted" data-copy="${key}"></dt>
-              <dd class="font-medium tabular-nums" data-timing="${key}"></dd>
-            </div>`).join('')}
-          </dl>
-        </section>
       </div>
     </div>
+    <section class="section timing-section" aria-labelledby="timing-title">
+      <div>
+        <h2 id="timing-title" data-copy="timing"></h2><p id="timing-segment" class="muted text-xs"></p>
+      </div>
+      <p id="timing-empty" class="muted text-xs leading-relaxed" data-copy="timingEmpty"></p>
+      <dl id="timing" class="grid grid-cols-2 gap-1.5 text-xs sm:grid-cols-8" hidden>
+        ${timingFields.map(key => `<div>
+          <dt class="muted" data-copy="${key}"></dt>
+          <dd class="font-medium tabular-nums" data-timing="${key}"></dd>
+        </div>`).join('')}
+      </dl>
+    </section>
   </main>`
 
 export function bindDashboard(root: HTMLElement) {

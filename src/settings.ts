@@ -10,7 +10,7 @@ import { applyTrace, emptyTrace, type PipelineConfig, type PipelineEvent } from 
 export async function renderSettings(root: HTMLElement, desktop: boolean) {
   document.body.dataset.view = 'settings'
   root.innerHTML = `
-    <div class="mx-auto w-full max-w-[72rem] px-3 pb-2.5 sm:px-4">
+    <div class="settings-shell mx-auto w-full max-w-[72rem] px-3 pb-2.5 sm:px-4">
       <header class="settings-header flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2">
         <div class="flex items-center gap-3">
           <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
