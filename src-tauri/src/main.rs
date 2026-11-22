@@ -706,8 +706,8 @@ fn update_tray(app: &AppHandle, control: &Control) {
 }
 
 fn default_model_directory(home: &Path) -> PathBuf {
-    // Use the same home-relative layout for model download and inference.
-    home.join(".config").join("AutoTranslate")
+    // Models use the same home-relative directory as the settings.
+    config_directory(home)
 }
 
 const WINDOW_SIZE_FILE: &str = "window.json";
@@ -1001,11 +1001,11 @@ mod tests {
     }
 
     #[test]
-    fn default_model_directory_is_under_the_users_home() {
+    fn models_share_the_settings_directory() {
         let home = std::path::Path::new(r"C:\Users\Sample");
         assert_eq!(
             super::default_model_directory(home),
-            home.join(r".config\AutoTranslate")
+            home.join(r".config\auto-translate")
         );
     }
 
