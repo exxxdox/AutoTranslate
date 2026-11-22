@@ -4,7 +4,9 @@ import json
 import os
 import sys
 from pathlib import Path
+from http.client import HTTPException
 
+from hy_mt import start_translation, translate_direct
 from models import install_models
 
 
@@ -16,12 +18,14 @@ HUB = ('en', 'zh')
 MAX_SUBTITLE_LENGTH = 4096
 
 
-def translate_subtitle(language, text, translate, simplify):
+def translate_subtitle(language, text, translate, simplify, *, direct=None):
     if language not in SUPPORTED_LANGUAGES:
         raise LookupError('unsupported_language')
     # Chinese transcripts, including Cantonese, only need traditional-to-simplified conversion.
     if language in ('zh', 'yue'):
         return simplify(text)
+    if direct is not None:
+        return simplify(direct(text))
     if language != 'en':
         text = translate(text, language, 'en')
     return simplify(translate(text, 'en', 'zh'))
@@ -44,7 +48,9 @@ def serve(incoming, outgoing, translate, check_ready=lambda: None):
                 raise ValueError
             language = request.get('language')
             text = request.get('text')
-            if not isinstance(language, str) or not isinstance(text, str) or len(text) > MAX_SUBTITLE_LENGTH:
+            final = request.get('final', False)
+            if (not isinstance(language, str) or not isinstance(text, str)
+                    or len(text) > MAX_SUBTITLE_LENGTH or type(final) is not bool):
                 raise ValueError
         except ValueError:
             result = {'error': 'invalid_request'}
@@ -54,7 +60,7 @@ def serve(incoming, outgoing, translate, check_ready=lambda: None):
                     check_ready()
                     result = {'text': ''}
                 else:
-                    result = {'text': translate(language, text)}
+                    result = {'text': translate(language, text, final)}
             except LookupError as error:
                 code = error.args[0] if error.args else None
                 result = {'error': code if code in ('missing_models', 'unsupported_language') else 'translation_failed'}
@@ -65,7 +71,7 @@ def serve(incoming, outgoing, translate, check_ready=lambda: None):
         outgoing.flush()
 
 
-def main(packages_dir):
+def main(packages_dir, acceleration):
     packages_dir = Path(packages_dir).resolve()
     runtime_dir = packages_dir.parent / 'argos-runtime'
     # Keep Argos isolated from globally installed packages and settings and force offline inference.
@@ -84,7 +90,7 @@ def main(packages_dir):
     sys.stdout.reconfigure(encoding='utf-8', newline='\n')
     outgoing = sys.stdout
     # Argos diagnostics must never enter the parent process's JSON stream.
-    with contextlib.redirect_stdout(sys.stderr):
+    with contextlib.redirect_stdout(sys.stderr), contextlib.ExitStack() as scope:
         from argostranslate.package import get_installed_packages
         from argostranslate.translate import translate
         from opencc import OpenCC
@@ -102,8 +108,23 @@ def main(packages_dir):
                 raise LookupError('missing_models')
             return translate(text, source, target)
 
+        server = None
+
+        def translate_final(text):
+            nonlocal server
+            if server is None:
+                server = scope.enter_context(start_translation(packages_dir.parent, acceleration))
+            try:
+                return translate_direct(server, text)
+            except (OSError, HTTPException):
+                # Allow the next final to restart a disconnected local server.
+                scope.close()
+                server = None
+                raise
+
         serve(sys.stdin, outgoing,
-              lambda language, text: translate_subtitle(language, text, translate_route, simplify),
+              lambda language, text, final: translate_subtitle(
+                  language, text, translate_route, simplify, direct=translate_final if final else None),
               lambda: check_ready(routes))
 
 
@@ -127,8 +148,7 @@ if __name__ == '__main__':
         sys.stdin.reconfigure(encoding='utf-8')
         sys.stdout.reconfigure(encoding='utf-8', newline='\n')
         run_worker(args.qwen_asr, args.asr_model or 'low', args.acceleration or 'auto', sys.stdin, sys.stdout)
-    elif args.packages_dir and not (args.prepare_models or args.qwen_asr or args.from_directory
-                                    or args.asr_model or args.acceleration):
-        main(args.packages_dir)
+    elif args.packages_dir and not (args.prepare_models or args.qwen_asr or args.from_directory or args.asr_model):
+        main(args.packages_dir, args.acceleration or 'auto')
     else:
         parser.error('Provide the local Argos packages directory, --prepare-models, or --qwen-asr')

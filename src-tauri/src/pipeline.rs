@@ -131,7 +131,8 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
     let mut vad_params = WhisperVadContextParams::default();
     vad_params.set_n_threads(1);
     let mut vad = WhisperVadContext::new(vad_bytes, vad_params).map_err(|_| "asr_failed")?;
-    let translator = Translator::start(worker, model_dir, stop).map_err(translation_status)?;
+    let translator =
+        Translator::start(worker, model_dir, acceleration, stop).map_err(translation_status)?;
 
     let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(32);
     let (output_tx, output_rx) = mpsc::channel::<Output>();
@@ -182,8 +183,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         scope.spawn(|| {
             translate(
                 translator,
-                worker,
-                model_dir,
+                (worker, model_dir, acceleration),
                 &translation_jobs,
                 stop,
                 session,
@@ -519,8 +519,7 @@ fn recognize(
 
 fn translate(
     mut translator: Translator,
-    worker: &Path,
-    model_dir: &Path,
+    (worker, model_dir, acceleration): (&Path, &Path, Acceleration),
     jobs: &Mutex<Queue<Job<Text>>>,
     stop: &AtomicBool,
     session: &AtomicU64,
@@ -537,7 +536,12 @@ fn translate(
             continue;
         }
         let translation_start = Instant::now();
-        let translated = translator.translate(&job.data.language, &job.data.value, stop);
+        let translated = translator.translate(
+            &job.data.language,
+            &job.data.value,
+            job.clock.is_some(),
+            stop,
+        );
         if let Some(clock) = &mut job.clock {
             clock.translated(translation_start, Instant::now());
         }
@@ -551,7 +555,7 @@ fn translate(
             Err(TranslationError::Worker) if !restarted && !stop.load(Relaxed) => {
                 let _ = output.send(Output::Restart);
                 drop(translator);
-                match Translator::start(worker, model_dir, stop) {
+                match Translator::start(worker, model_dir, acceleration, stop) {
                     Ok(replacement) => {
                         translator = replacement;
                         restarted = true;

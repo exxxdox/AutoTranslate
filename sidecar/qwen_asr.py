@@ -212,18 +212,22 @@ def check_offload(stderr, offloaded):
 
 
 @contextlib.contextmanager
-def start_server(executable, weights, projector, backend):
+def start_server(executable, weights, projector=None, *, backend):
     port = local_port()
     token = secrets.token_urlsafe(24)
     # The request is private to this process and shared with no remote host.
     thread_count = str(max(1, min(8, os.cpu_count() or 4)))
-    args = [str(executable), '-m', str(weights), '--mmproj', str(projector), '--host', '127.0.0.1',
+    args = [str(executable), '-m', str(weights), '--host', '127.0.0.1',
             '--port', str(port), '--api-key', token, '-np', '1', '-c', '2048', '-t', thread_count,
             '--offline', '--no-ui', '--device', 'Vulkan0' if backend == 'gpu' else 'none',
             '-ngl', '99' if backend == 'gpu' else '0']
+    if projector is not None:
+        args.extend(['--mmproj', str(projector)])
     if backend == 'gpu':
+        args.extend(['--log-verbosity', '4'])
         # Short audio windows encode faster on the CPU on the reference RTX 3070 Ti.
-        args.extend(['--no-mmproj-offload', '--log-verbosity', '4'])
+        if projector is not None:
+            args.append('--no-mmproj-offload')
     process = subprocess.Popen(args, cwd=executable.parent, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL,
                                stderr=subprocess.PIPE if backend == 'gpu' else subprocess.DEVNULL,

@@ -38,7 +38,7 @@ pub enum Acceleration {
 }
 
 impl Acceleration {
-    fn id(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Cpu => "cpu",

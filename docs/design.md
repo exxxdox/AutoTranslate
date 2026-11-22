@@ -17,7 +17,7 @@
 | 回环采集 | Rust 通过 `wasapi` 调用 Windows API 读取默认或指定的播放端点。采集线程及时复制音频并释放系统缓冲区。默认端点变更时重新连接。手动选择的端点断开时，等待该设备恢复或用户改选，并在设置里显示状态。MVP 使用 WASAPI 流中断标志和收到音频时的单调时钟。 [WASAPI 采集接口](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) |
 | 音频处理 | 将端点 PCM 转为 16 kHz 单声道，保留采集时间和流中断标记。VAD 按三个完整的 32 毫秒 Silero 窗口判断一帧，检测副本最高放大 4 倍，识别使用原始 PCM。起始需连续两帧高概率，短暂漏检后仍可用较低阈值接续，近静音帧不计入有效语音。分段最多保留 300 毫秒前导和 200 毫秒尾音。音乐、音效和重叠说话仍可能混入。 |
 | ASR | 低、中、高三档分别使用 Qwen3-ASR 0.6B Q8、0.6B BF16 和 1.7B Q8。每次只加载所选权重和音频投影器。Windows 上用本地 llama.cpp 进程逐 token 输出结果并检测语言，自动模式优先使用 Vulkan。 |
-| 语言与翻译 | 字幕支持中文、粤语、英语、阿拉伯语、德语、法语、西班牙语、葡萄牙语、意大利语、韩语、俄语、泰语、越南语、日语。中文和粤语原文经繁简归一后直接显示。英语用 Argos 直接译为简体中文，其余支持的语种先译为英语再转简体中文。启动只校验英中枢纽路线，某语种包缺失时跳过该段并在设置提示。随安装包分发的 Python + Argos 进程启动后复用模型。 |
+| 语言与翻译 | 字幕支持中文、粤语、英语、阿拉伯语、德语、法语、西班牙语、葡萄牙语、意大利语、韩语、俄语、泰语、越南语、日语。中文和粤语原文经繁简归一后直接显示。12 种外语的草稿沿用 Argos，定稿由 Hy-MT2-1.8B 直接翻成简体中文。首次外语定稿时校验并加载共享翻译模型，缺失时在设置页提示。 |
 | 字幕调度 | 会话号、分段编号和修订号确定字幕行和版本。队列合并同一行尚未处理的临时更新，定稿保留各阶段计时。调度器拒绝过期、倒序的结果并管理清屏。 |
 | 桌面界面 | Tauri 2 承载浮层与设置。后端向界面发送字幕、状态和耗时。浮层透明、置顶、鼠标穿透并避免抢占焦点。设置页控制启停、设备、模型和样式，并显示最近检测到的源语言、支持生成中文字幕的语种和最近一条字幕的耗时。应用只运行一个实例，再次启动会打开设置页。 |
 
@@ -39,7 +39,7 @@
 
 - 设置页支持中英文，默认跟随系统语言，可手动切换。浮层统一显示简体中文。设置页可修改字号、位置、透明度和目标显示器，设置过程使用预览文本。正常观影时只有字幕文本，空闲时隐藏。
 - 设置存入用户应用数据目录。模型默认下载到 `~/.config/AutoTranslate`，用户可以选择已准备好的其他模型目录。音频、原文和译文默认只在内存中保留。诊断默认仅记录设备或模型错误、队列状态和耗时等技术信息，不记录对白。
-- 模型包记录版本、支持的语向及校验摘要。下载所选识别档位时复用当前目录的 VAD、Argos 和已安装权重。应用按清单校验下载与离线导入，并检查解包路径和结构。模型校验成功后再替换文件，已下载的档位可离线切换。
+- 模型包记录版本、支持的语向及校验摘要。下载所选识别档位时复用当前目录的 VAD、Argos、Hy-MT2 和已安装权重。应用按清单校验下载与离线导入，并检查解包路径和结构。模型校验成功后再替换文件，已下载的档位可离线切换。
 - 首次安装和模型准备可以联网。应用安装包附带 Python、Argos 和运行所需的本地依赖，用户可另行下载或导入模型。应用、WebView2 和所选模型就绪后，采集、识别、翻译与浮层可在断网环境中工作。系统运行时的更新由 Windows 环境管理。 [Tauri Windows 安装选项](https://v2.tauri.app/distribute/windows-installer/#webview2-installation-options)
 
 ## 6. 技术依赖与方案选择
@@ -49,7 +49,7 @@
 | 桌面壳与前端 | Rust stable、Cargo、Tauri 2、WebView2、Node.js LTS、TypeScript strict、Vite、Tailwind CSS、pnpm | Rust 与 Tauri 为讨论确定的方向。两页共用一套静态前端，首版可用原生 TypeScript。具体版本在第一次可重复构建时锁定。 [Tauri 构建依赖](https://v2.tauri.app/start/prerequisites/) |
 | Windows 音频和重采样 | `wasapi`，WASAPI 回环与 COM | 共享模式由 Windows 音频引擎完成下混和重采样。MVP 每 500 毫秒检查默认输出端点。 [Windows Rust API](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/Audio/index.html) |
 | VAD 和 ASR | Silero VAD（由 `whisper-rs` 调用）、Qwen3-ASR、llama.cpp CPU/Vulkan 本地运行时 | 模型与运行时按清单下载并校验，GPU 初始化或推理失败后回退到 CPU。 [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) · [llama.cpp](https://github.com/ggml-org/llama.cpp) |
-| 本地翻译 | Argos Translate 随安装包分发为常驻进程，包含 Python 运行时和锁定版本所需的 CTranslate2、分词及断句资源，经本地标准输入输出与 Rust 通信 | 首版选型已确认。验证 Windows 配套依赖、断网首译、日语和韩语转译质量、语言包许可和安装体积。 [Argos 翻译库](https://github.com/argosopentech/argos-translate) · [语言包索引](https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json) · [Tauri Sidecar](https://v2.tauri.app/develop/sidecar/) |
+| 本地翻译 | Argos Translate 处理草稿，Hy-MT2-1.8B Q4_K_M 处理外语定稿。Python 工作进程经标准输入输出与 Rust 通信，Hy-MT2 共用本地 llama.cpp 运行时。 | 自动模式让翻译使用 CPU，以便为语音识别和被采集的应用留出显存。GPU 模式让定稿翻译尝试 Vulkan，初始化失败时回退到 CPU。 [混元模型权重](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF) · [Argos 翻译库](https://github.com/argosopentech/argos-translate) · [Tauri Sidecar](https://v2.tauri.app/develop/sidecar/) |
 | 繁简转换 | OpenCC 兼容的离线转换组件 | 验证繁体输出和专名后定绑定。 [OpenCC](https://github.com/BYVoid/OpenCC) |
 
 翻译进程可替换，采集和浮层共用同一份字幕协议。若面向 Steam 商业发行，发布前需要为实际分发的每个二进制、翻译包、权重和字典记录出处、版本、许可及署名要求。阻塞发布的资源在选型阶段替换。

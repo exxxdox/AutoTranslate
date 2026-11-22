@@ -1,3 +1,4 @@
+use crate::asr::Acceleration;
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -26,6 +27,7 @@ pub struct Translator {
     input: ChildStdin,
     output: Receiver<Reply>,
     id: u64,
+    direct_ready: bool,
 }
 
 pub enum TranslationError {
@@ -39,10 +41,12 @@ impl Translator {
     pub fn start(
         executable: &Path,
         model_dir: &Path,
+        acceleration: Acceleration,
         stop: &AtomicBool,
     ) -> Result<Self, TranslationError> {
         let mut child = worker_command(executable)
             .arg(model_dir.join("argos"))
+            .args(["--acceleration", acceleration.id()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -78,8 +82,9 @@ impl Translator {
             input,
             output,
             id: 0,
+            direct_ready: false,
         };
-        worker.request("", "", stop, Duration::from_secs(25))?;
+        worker.request("", "", false, stop, Duration::from_secs(25))?;
         Ok(worker)
     }
 
@@ -87,15 +92,34 @@ impl Translator {
         &mut self,
         language: &str,
         text: &str,
+        finalized: bool,
         stop: &AtomicBool,
     ) -> Result<String, TranslationError> {
-        self.request(language, text, stop, Duration::from_secs(6))
+        let direct = finalized && !matches!(language, "zh" | "yue");
+        // A first final may verify the model and start both GPU and CPU runtimes.
+        let timeout = match (direct, self.direct_ready) {
+            (true, false) => 80,
+            (true, true) => 20,
+            _ => 6,
+        };
+        let result = self.request(
+            language,
+            text,
+            finalized,
+            stop,
+            Duration::from_secs(timeout),
+        );
+        if direct {
+            self.direct_ready = result.is_ok();
+        }
+        result
     }
 
     fn request(
         &mut self,
         language: &str,
         text: &str,
+        finalized: bool,
         stop: &AtomicBool,
         timeout: Duration,
     ) -> Result<String, TranslationError> {
@@ -104,7 +128,7 @@ impl Translator {
         writeln!(
             self.input,
             "{}",
-            json!({"id": id, "language": language, "text": text})
+            json!({"id": id, "language": language, "text": text, "final": finalized})
         )
         .map_err(|_| TranslationError::Worker)?;
         let deadline = Instant::now() + timeout;

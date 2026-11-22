@@ -10,7 +10,7 @@ pwsh -NoProfile -File scripts/build-sidecar.ps1
 pnpm tauri build --config src-tauri/tauri.bundle.json
 ```
 
-NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri 配置会将 Python 工作进程加入同一个 Windows x64 安装包，负责 Argos 翻译和管理 Qwen3-ASR。
+NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri 配置会将 Python 工作进程加入同一个 Windows x64 安装包，负责 Argos 草稿翻译，并管理 Qwen3-ASR 和 Hy-MT2。
 
 ## 本地调试
 
@@ -18,9 +18,9 @@ NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri �
 
 `pnpm tauri dev` 和 `pnpm tauri build` 会加载 Visual Studio x64 工具，并为 VAD 的 Rust 绑定查找 `libclang.dll`。优先使用当前终端的 `LIBCLANG_PATH` 或现有 LLVM。没有可用的 DLL 时，通过 uv 把固定版本的构建依赖放在项目 `tmp/windows-tools`，该步骤首次可能需要网络。直接运行 `cargo test` 时，可手动把 `LIBCLANG_PATH` 指向已有 DLL 所在目录。
 
-## Qwen3-ASR 加速
+## 推理加速
 
-默认的 `pnpm tauri dev` 和安装包共用本地 Qwen3-ASR CPU/Vulkan 运行时。自动模式优先尝试 Vulkan，GPU 不可用或推理失败时回退到 CPU。Vulkan 模式用 GPU 生成转写，短音频窗的编码留在 CPU。运行状态显示实际后端。VAD 和 Argos 使用 CPU。预编译识别运行时无需 Vulkan SDK。
+默认的 `pnpm tauri dev` 和安装包共用 llama.cpp 的 CPU/Vulkan 运行时。自动模式优先用 Vulkan 转写，Hy-MT2 定稿翻译使用 CPU。显式选择 GPU 时，转写和 Hy-MT2 都尝试使用 Vulkan。VAD 和 Argos 草稿使用 CPU。运行状态显示实际的转写后端。预编译运行时无需 Vulkan SDK。
 
 ## 准备模型
 
@@ -32,7 +32,7 @@ NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri �
 | 中 | Qwen3-ASR 0.6B BF16 | 约 1.89 GB |
 | 高 | Qwen3-ASR 1.7B Q8 | 约 2.52 GB |
 
-「下载所选模型」下载当前档位的解码权重、音频投影器及缺少的共享运行时、VAD 和 Argos 文件。Vulkan 运行时下载失败时，已备齐的模型仍可通过 CPU 离线使用。已下载的其它档位可离线切换。模型写到设置中选定的目录，默认是 `~/.config/AutoTranslate`，在 Windows 上即 `%USERPROFILE%\.config\AutoTranslate`。
+「下载所选模型」下载当前档位的解码权重和音频投影器，并补齐共享的运行时、VAD、Argos 和 Hy-MT2 文件。外语定稿使用 Hy-MT2 直接译成简体中文，约 1.13 GB 的权重由所有档位共用，首次外语定稿时加载。Vulkan 运行时下载失败时，已备齐的模型仍可通过 CPU 离线使用。已下载的其它档位可离线切换。模型写到设置中选定的目录，默认是 `~/.config/AutoTranslate`，在 Windows 上即 `%USERPROFILE%\.config\AutoTranslate`。
 
 网络环境无法访问某个官方模型源时，可将 [模型清单](../sidecar/model-sources.json) 列出的文件放入同一个目录，按 [翻译进程说明](../sidecar/README.md) 校验、导入，再在设置中选择准备好的模型根目录。安装、模型和 WebView2 就绪后，可断网启动、播放并翻译。
 

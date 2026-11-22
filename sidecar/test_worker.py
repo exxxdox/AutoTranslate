@@ -37,6 +37,24 @@ class WorkerTest(unittest.TestCase):
         for language in ('zh', 'yue'):
             self.assertEqual(translate_subtitle(language, '測試', None, lambda _: '测试'), '测试')
 
+    def test_final_translation_uses_direct_model_for_each_supported_foreign_language(self):
+        calls = []
+
+        def direct(text):
+            calls.append(text)
+            return '別交出去'
+
+        def draft(*_):
+            self.fail('Final text must never go through the Argos pivot')
+
+        for language in SUPPORTED_LANGUAGES - {'zh', 'yue'}:
+            with self.subTest(language=language):
+                self.assertEqual(translate_subtitle(language, language, draft, lambda text: text.replace('別', '别'),
+                                                   direct=direct), '别交出去')
+        for language in ('zh', 'yue'):
+            self.assertEqual(translate_subtitle(language, '測試', draft, lambda _: '测试', direct=direct), '测试')
+        self.assertCountEqual(calls, SUPPORTED_LANGUAGES - {'zh', 'yue'})
+
     def test_unsupported_languages_are_rejected_before_translation(self):
         for language in ('id', 'tr', 'fil', 'mk', 'xx'):
             with self.assertRaises(LookupError) as raised:
@@ -54,7 +72,8 @@ class WorkerTest(unittest.TestCase):
                                '{"id":4,"language":"ja","text":"こんばんは"}\n')
         outgoing = io.StringIO()
 
-        def translate(language, text):
+        def translate(language, text, final):
+            self.assertFalse(final)
             return translate_subtitle(language, text, lambda *_: '晚上好', str)
 
         serve(incoming, outgoing, translate)
@@ -62,6 +81,28 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(invalid, {'id': None, 'error': 'invalid_request'})
         self.assertEqual(unsupported, {'id': 3, 'error': 'unsupported_language'})
         self.assertEqual(valid, {'id': 4, 'text': '晚上好'})
+
+    def test_request_routes_only_explicit_boolean_finals_to_the_direct_model(self):
+        requests = [
+            {'id': 1, 'language': 'ja', 'text': 'draft'},
+            {'id': 2, 'language': 'ja', 'text': 'final', 'final': True},
+            {'id': 3, 'language': 'ja', 'text': 'invalid', 'final': 1},
+            {'id': 4, 'language': 'ja', 'text': 'draft', 'final': False},
+            {'id': 5, 'language': 'ja', 'text': 'missing', 'final': True},
+        ]
+        outgoing = io.StringIO()
+
+        def translate(language, text, final):
+            if text == 'missing':
+                raise LookupError('missing_models')
+            return '混元' if final else 'Argos'
+
+        serve(io.StringIO(''.join(json.dumps(request) + '\n' for request in requests)), outgoing, translate)
+        self.assertEqual(list(map(json.loads, outgoing.getvalue().splitlines())), [
+            {'id': 1, 'text': 'Argos'}, {'id': 2, 'text': '混元'},
+            {'id': 3, 'error': 'invalid_request'}, {'id': 4, 'text': 'Argos'},
+            {'id': 5, 'error': 'missing_models'},
+        ])
 
     def test_health_check_reports_missing_models(self):
         incoming = io.StringIO('{"id":0,"language":"","text":""}\n')

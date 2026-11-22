@@ -7,10 +7,19 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from models import MANIFEST, USER_AGENT, install_models
+from models import MANIFEST, USER_AGENT, install_models, prepare_candidate
 
 
 class ModelInstallTest(unittest.TestCase):
+    def test_translation_weights_are_shared_and_use_the_large_weight_size_limit(self):
+        manifest = json.loads(MANIFEST.read_text(encoding='utf-8'))
+        weights = [entry for entry in manifest if entry.get('role') == 'translation']
+        self.assertEqual(len(weights), 1)
+        self.assertNotIn('tier', weights[0])
+        with patch('models.download_model') as download, patch('models.checksum', return_value=weights[0]['sha256']):
+            prepare_candidate(weights[0], self.destination, None)
+        self.assertGreaterEqual(download.call_args.args[2], 1_133_080_448)
+
     def test_manifest_only_downloads_routes_for_supported_languages(self):
         routes = [tuple(entry['route']) for entry in json.loads(MANIFEST.read_text(encoding='utf-8'))
                   if 'route' in entry]

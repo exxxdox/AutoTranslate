@@ -48,6 +48,13 @@
     "role": "projector"
   },
   {
+    "file": "Hy-MT2-1.8B-Q4_K_M.gguf",
+    "url": "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/b27182d/Hy-MT2-1.8B-Q4_K_M.gguf",
+    "mirror": "https://hf-mirror.com/tencent/Hy-MT2-1.8B-GGUF/resolve/b27182d/Hy-MT2-1.8B-Q4_K_M.gguf",
+    "sha256": "dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699",
+    "role": "translation"
+  },
+  {
     "file": "llama-b12606-bin-win-cpu-x64.zip",
     "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12606/llama-b12606-bin-win-cpu-x64.zip",
     "mirror": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/775213631",

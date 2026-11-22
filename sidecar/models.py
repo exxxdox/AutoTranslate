@@ -13,7 +13,7 @@ PROGRESS_PREFIX = 'AUTOTRANSLATE_PROGRESS '
 # argos-net.com answers 403 to urllib's default Python-urllib User-Agent.
 USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoTranslate/0.1'
 MAX_MODEL_SIZE = 1024 * 1024 * 1024
-MAX_RECOGNIZER_SIZE = 3 * MAX_MODEL_SIZE
+MAX_GGUF_SIZE = 3 * MAX_MODEL_SIZE
 MANIFEST = Path(__file__).with_name('model-sources.json')
 
 
@@ -84,7 +84,8 @@ def download_model(url, candidate, limit, progress=None):
 
 def prepare_candidate(entry, candidate, source_directory):
     file_name = entry['file']
-    limit = MAX_RECOGNIZER_SIZE if entry.get('tier') else MAX_MODEL_SIZE
+    # The shared translation GGUF also exceeds the limit for Argos archives.
+    limit = MAX_GGUF_SIZE if entry.get('tier') or entry.get('role') == 'translation' else MAX_MODEL_SIZE
     if source_directory is not None:
         source = source_directory / file_name
         if source.stat().st_size > limit:
