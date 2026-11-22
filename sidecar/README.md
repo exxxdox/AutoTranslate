@@ -2,7 +2,7 @@
 
 开发机用 `uv` 和 Windows x64 Python 3.12 构建。运行 `pwsh -NoProfile -File scripts/build-sidecar.ps1` 生成 `src-tauri/binaries/argos-worker-x86_64-pc-windows-msvc.exe`。安装包通过 Tauri 的外部二进制配置携带该进程，用户可以使用随包的 Python 运行时。开发机已有全部缓存时，构建可带 `-Offline`。
 
-翻译进程接收应用模型根目录下的 `argos` 子目录作为第一个参数，标准输入输出使用 UTF-8 JSON Lines。输入包含 `id`、`language`、`text`，输出包含相同的 `id` 及 `text` 或 `error`。发送 `id` 为 `0` 且语言和文本为空的请求，只校验英中枢纽路线；其他语种包在对应段落翻译时校验，缺失则返回 `missing_models`。支持 Qwen3-ASR 30 种语言中的 28 种，菲律宾语和马其顿语没有 Argos 包，返回 `unsupported_language`。Python 日志写到标准错误。
+翻译进程接收应用模型根目录下的 `argos` 子目录作为第一个参数，标准输入输出使用 UTF-8 JSON Lines。输入包含 `id`、`language`、`text`，输出包含相同的 `id` 及 `text` 或 `error`。发送 `id` 为 `0` 且语言和文本为空的请求，只校验英中枢纽路线。其他语种包在对应段落翻译时校验，缺失则返回 `missing_models`。字幕支持 `zh`、`yue`、`en`、`ar`、`de`、`fr`、`es`、`pt`、`it`、`ko`、`ru`、`th`、`vi` 和 `ja`。其他语种返回 `unsupported_language`。Python 日志写到标准错误。
 
 同一个可执行文件支持 `--prepare-models <模型根目录>`，`--asr-model` 可选 `low`、`medium` 或 `high`，默认低档。联网模式按 [模型清单](model-sources.json) 获取对应的 Qwen3-ASR 权重、音频投影器和缺少的共享文件。传入 `--from-directory <模型文件目录>` 可离线导入。两种方式都校验 SHA-256，保留此前下载的档位。
 

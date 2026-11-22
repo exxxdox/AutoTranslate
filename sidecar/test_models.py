@@ -7,10 +7,18 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from models import USER_AGENT, install_models
+from models import MANIFEST, USER_AGENT, install_models
 
 
 class ModelInstallTest(unittest.TestCase):
+    def test_manifest_only_downloads_routes_for_supported_languages(self):
+        routes = [tuple(entry['route']) for entry in json.loads(MANIFEST.read_text(encoding='utf-8'))
+                  if 'route' in entry]
+        self.assertCountEqual(routes, [
+            ('en', 'zh'), ('ar', 'en'), ('de', 'en'), ('fr', 'en'), ('es', 'en'), ('pt', 'en'),
+            ('it', 'en'), ('ko', 'en'), ('ru', 'en'), ('th', 'en'), ('vi', 'en'), ('ja', 'en'),
+        ])
+
     def setUp(self):
         self.workspace = tempfile.TemporaryDirectory()
         self.addCleanup(self.workspace.cleanup)

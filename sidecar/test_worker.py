@@ -2,10 +2,15 @@ import io
 import json
 import unittest
 
-from worker import check_ready, serve, translate_subtitle
+from worker import SUPPORTED_LANGUAGES, check_ready, serve, translate_subtitle
 
 
 class WorkerTest(unittest.TestCase):
+    def test_only_configured_languages_support_subtitles(self):
+        self.assertEqual(SUPPORTED_LANGUAGES, {
+            'zh', 'yue', 'en', 'ar', 'de', 'fr', 'es', 'pt', 'it', 'ko', 'ru', 'th', 'vi', 'ja',
+        })
+
     def test_non_english_speech_pivots_through_english(self):
         calls = []
 
@@ -32,8 +37,8 @@ class WorkerTest(unittest.TestCase):
         for language in ('zh', 'yue'):
             self.assertEqual(translate_subtitle(language, '測試', None, lambda _: '测试'), '测试')
 
-    def test_languages_without_an_argos_package_are_rejected(self):
-        for language in ('fil', 'mk', 'xx'):
+    def test_unsupported_languages_are_rejected_before_translation(self):
+        for language in ('id', 'tr', 'fil', 'mk', 'xx'):
             with self.assertRaises(LookupError) as raised:
                 translate_subtitle(language, 'text', None, str)
             self.assertEqual(raised.exception.args, ('unsupported_language',))

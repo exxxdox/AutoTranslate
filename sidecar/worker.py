@@ -8,10 +8,9 @@ from pathlib import Path
 from models import install_models
 
 
-# Filipino and Macedonian are recognized by Qwen3-ASR but have no Argos package.
+# Match the app's subtitle allowlist even when older translation packages are installed.
 SUPPORTED_LANGUAGES = frozenset({
-    'zh', 'yue', 'en', 'ar', 'de', 'fr', 'es', 'pt', 'id', 'it', 'ko', 'ru', 'th', 'vi',
-    'ja', 'tr', 'hi', 'ms', 'nl', 'sv', 'da', 'fi', 'pl', 'cs', 'fa', 'el', 'hu', 'ro',
+    'zh', 'yue', 'en', 'ar', 'de', 'fr', 'es', 'pt', 'it', 'ko', 'ru', 'th', 'vi', 'ja',
 })
 HUB = ('en', 'zh')
 MAX_SUBTITLE_LENGTH = 4096

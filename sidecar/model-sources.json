@@ -104,38 +104,11 @@
     ]
   },
   {
-    "file": "translate-cs_en-1_9_6.argosmodel",
-    "url": "https://argos-net.com/v1/translate-cs_en-1_9_6.argosmodel",
-    "sha256": "f1683b1ac5e826c7e3db2b0ea5d73191cdd695d6523b112363d8a769203dcb62",
-    "route": [
-      "cs",
-      "en"
-    ]
-  },
-  {
-    "file": "translate-da_en-1_9.argosmodel",
-    "url": "https://argos-net.com/v1/translate-da_en-1_9.argosmodel",
-    "sha256": "cf0e4ddc78a6cc4c9093fcd8b5f22285fc5d0a8fe8650940cdc913da6295c585",
-    "route": [
-      "da",
-      "en"
-    ]
-  },
-  {
     "file": "translate-de_en-1_3.argosmodel",
     "url": "https://argos-net.com/v1/translate-de_en-1_3.argosmodel",
     "sha256": "becc2b0011f8249fcb89be9ecb75ba0d876b1fab93c28ee6ff0420936897d637",
     "route": [
       "de",
-      "en"
-    ]
-  },
-  {
-    "file": "translate-el_en-1_9.argosmodel",
-    "url": "https://argos-net.com/v1/translate-el_en-1_9.argosmodel",
-    "sha256": "51fa664c561a25d48150ab1d334e2f43e43c082c37bc82222b7c98804614563c",
-    "route": [
-      "el",
       "en"
     ]
   },
@@ -149,56 +122,11 @@
     ]
   },
   {
-    "file": "translate-fa_en-1_5.argosmodel",
-    "url": "https://argos-net.com/v1/translate-fa_en-1_5.argosmodel",
-    "sha256": "ee79b584708fefff1cf61181fcb89b9c207b3bfeb2287c5610c3399dd034074c",
-    "route": [
-      "fa",
-      "en"
-    ]
-  },
-  {
-    "file": "translate-fi_en-1_9.argosmodel",
-    "url": "https://argos-net.com/v1/translate-fi_en-1_9.argosmodel",
-    "sha256": "7be1ad3a02c160ac1a2a33697b59a20ae49cbfe92f4cb34fd6185841a7bd00fe",
-    "route": [
-      "fi",
-      "en"
-    ]
-  },
-  {
     "file": "translate-fr_en-1_9.argosmodel",
     "url": "https://argos-net.com/v1/translate-fr_en-1_9.argosmodel",
     "sha256": "3b3052fee6bb1e8e8e632a26a723eb2a2c7710dfe73ba61ffd9b83e85d4f14c1",
     "route": [
       "fr",
-      "en"
-    ]
-  },
-  {
-    "file": "translate-hi_en-1_1.argosmodel",
-    "url": "https://argos-net.com/v1/translate-hi_en-1_1.argosmodel",
-    "sha256": "f99eadf297073c0f5a320df5d634ebb73e9ab0b819404edf7bd0a0daf6b1ce43",
-    "route": [
-      "hi",
-      "en"
-    ]
-  },
-  {
-    "file": "translate-hu_en-1_9.argosmodel",
-    "url": "https://argos-net.com/v1/translate-hu_en-1_9.argosmodel",
-    "sha256": "aa47290c64ba26a59dff60da464a4eb4466841241594b4dd023ab597b9f6faba",
-    "route": [
-      "hu",
-      "en"
-    ]
-  },
-  {
-    "file": "translate-id_en-1_9.argosmodel",
-    "url": "https://argos-net.com/v1/translate-id_en-1_9.argosmodel",
-    "sha256": "b494f6109dd7ceae32cb44cc721a14039abce938dc773a70087e73301ef4fed4",
-    "route": [
-      "id",
       "en"
     ]
   },
@@ -212,47 +140,11 @@
     ]
   },
   {
-    "file": "translate-ms_en-1_9.argosmodel",
-    "url": "https://argos-net.com/v1/translate-ms_en-1_9.argosmodel",
-    "sha256": "4582268f79c733749a58566f5d796cf7749000633fddf406b3c23e808ebcb3b0",
-    "route": [
-      "ms",
-      "en"
-    ]
-  },
-  {
-    "file": "translate-nl_en-1_8.argosmodel",
-    "url": "https://argos-net.com/v1/translate-nl_en-1_8.argosmodel",
-    "sha256": "f49ac90c5812e0cb86a2858f4cfa61accec8709612728e6f805f0771c9a91e0e",
-    "route": [
-      "nl",
-      "en"
-    ]
-  },
-  {
-    "file": "translate-pl_en-1_9.argosmodel",
-    "url": "https://argos-net.com/v1/translate-pl_en-1_9.argosmodel",
-    "sha256": "07eda9edbd6ae5121df7c1d7bd847030423269b8c5056f1c222495c4a81e1721",
-    "route": [
-      "pl",
-      "en"
-    ]
-  },
-  {
     "file": "translate-pt_en-1_9.argosmodel",
     "url": "https://argos-net.com/v1/translate-pt_en-1_9.argosmodel",
     "sha256": "ae76df6f650895c16f2b582065014fab496755ca846ecb19fae81d51f332a38e",
     "route": [
       "pt",
-      "en"
-    ]
-  },
-  {
-    "file": "translate-ro_en-1_9.argosmodel",
-    "url": "https://argos-net.com/v1/translate-ro_en-1_9.argosmodel",
-    "sha256": "21dba44a9a2455d385264ff103e9eaa5bfc6c0b83eef69e6d1df4c497bcd00af",
-    "route": [
-      "ro",
       "en"
     ]
   },
@@ -266,29 +158,11 @@
     ]
   },
   {
-    "file": "translate-sv_en-1_5.argosmodel",
-    "url": "https://argos-net.com/v1/translate-sv_en-1_5.argosmodel",
-    "sha256": "b4afa5e9ad1834e80bf3f87c74f497bab118d358dbf174320d3e5acdfcdae2f8",
-    "route": [
-      "sv",
-      "en"
-    ]
-  },
-  {
     "file": "translate-th_en-1_9.argosmodel",
     "url": "https://argos-net.com/v1/translate-th_en-1_9.argosmodel",
     "sha256": "b6642c07389b156f568aa08c64140243bc1b1926f82df2559a2eae08316f84ce",
     "route": [
       "th",
-      "en"
-    ]
-  },
-  {
-    "file": "translate-tr_en-1_5.argosmodel",
-    "url": "https://argos-net.com/v1/translate-tr_en-1_5.argosmodel",
-    "sha256": "15217905586561fac843efb5730aabff9a1534d5a9aa3f6ebcc0f9641394ac2d",
-    "route": [
-      "tr",
       "en"
     ]
   },

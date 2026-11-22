@@ -16,10 +16,9 @@ const TICK: Duration = Duration::from_millis(25);
 const FRAME: usize = 3 * 512;
 const QUEUE_CAPACITY: usize = 16;
 const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
-/// Qwen3-ASR languages that have a bundled Argos route (Filipino and Macedonian are excluded).
+/// Subtitle languages with bundled translation support. Keep in sync with the Argos worker.
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
-    "zh", "yue", "en", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th", "vi", "ja",
-    "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fa", "el", "hu", "ro",
+    "zh", "yue", "en", "ar", "de", "fr", "es", "pt", "it", "ko", "ru", "th", "vi", "ja",
 ];
 
 #[derive(Clone, Serialize)]

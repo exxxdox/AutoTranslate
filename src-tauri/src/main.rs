@@ -631,15 +631,13 @@ mod tests {
         assert_eq!(
             idle["supportedLanguages"],
             serde_json::json!([
-                "zh", "yue", "en", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th",
-                "vi", "ja", "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fa", "el", "hu",
-                "ro"
+                "zh", "yue", "en", "ar", "de", "fr", "es", "pt", "it", "ko", "ru", "th", "vi", "ja"
             ])
         );
 
-        status.detected_language = Some("es".into());
+        status.detected_language = Some("id".into());
         let detected = serde_json::to_value(&status).unwrap();
-        assert_eq!(detected["detectedLanguage"], "es");
+        assert_eq!(detected["detectedLanguage"], "id");
         assert_eq!(detected["supportedLanguages"], idle["supportedLanguages"]);
     }
 
