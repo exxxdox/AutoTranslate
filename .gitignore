@@ -5,3 +5,20 @@
 /src-tauri/gen/
 /src-tauri/binaries/
 __pycache__/
+
+# Local secrets and environment overrides
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.local
+
+# Editor and OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
