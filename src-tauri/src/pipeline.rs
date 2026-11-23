@@ -75,7 +75,6 @@ pub fn config() -> serde_json::Value {
         "releaseFrames": core::RELEASE_FRAMES,
         "preRollMs": samples_to_ms(core::PRE_ROLL),
         "endSilenceMs": samples_to_ms(core::END_SILENCE),
-        "japaneseEndSilenceMs": samples_to_ms(core::JAPANESE_END_SILENCE),
         "trailingPadMs": samples_to_ms(core::TRAILING_PAD),
         "minSpeechMs": samples_to_ms(core::MIN_SPEECH),
         "previewIntervalMs": samples_to_ms(core::PREVIEW_INTERVAL),
@@ -463,7 +462,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                         && generation == capture_generation.load(Relaxed)
                         && detected_session == session.load(Relaxed) =>
                     {
-                        segmenter.set_language(Some(&language));
+                        // Detection drives subtitle stitching and the UI only; segmentation is language-independent.
                         emit(Event::DetectedLanguage(Some(language)));
                     }
                     Output::Warning(code) => emit(Event::Running(

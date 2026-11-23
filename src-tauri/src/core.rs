@@ -116,8 +116,8 @@ pub const LONG_PHRASE: usize = 128_000;
 pub const MAX_AUDIO: usize = 240_000;
 // Six 96 ms frames give Smart Turn one extra chance to reject a mid-sentence pause.
 pub const TURN_HOLD: usize = 6 * 1_536;
+// One pause threshold for every language: Smart Turn decides whether a pause ends a sentence.
 pub const END_SILENCE: usize = 8_000;
-pub const JAPANESE_END_SILENCE: usize = 16_896;
 
 pub fn samples_to_ms(samples: usize) -> usize {
     samples * 1000 / SAMPLE_RATE
@@ -202,25 +202,12 @@ pub struct Segmenter {
     last_preview: usize,
     speech_start: Option<Instant>,
     speech_end: Option<Instant>,
-    japanese: bool,
     end_decision: Option<bool>,
 }
 
 impl Segmenter {
-    pub fn set_language(&mut self, language: Option<&str>) {
-        self.japanese = language == Some("ja");
-    }
-
-    fn end_silence(&self) -> usize {
-        if self.japanese {
-            JAPANESE_END_SILENCE
-        } else {
-            END_SILENCE
-        }
-    }
-
     pub fn end_silence_ms(&self) -> usize {
-        samples_to_ms(self.end_silence())
+        samples_to_ms(END_SILENCE)
     }
 
     pub fn buffered_ms(&self) -> usize {
@@ -279,10 +266,9 @@ impl Segmenter {
         let short_pause_in_long_phrase = self.audio.len().saturating_sub(self.quiet) >= LONG_PHRASE
             && self.quiet >= TRAILING_PAD;
         let over_limit = self.audio.len() + samples.len() > MAX_AUDIO;
-        // Extra context bridges Japanese clause pauses. Both modes keep the 15 s ASR limit.
         let cut = if over_limit {
             Cut::Limit
-        } else if self.quiet >= self.end_silence() {
+        } else if self.quiet >= END_SILENCE {
             // Noise bursts shorter than the minimum speech length never reach transcription.
             if self.voiced < MIN_SPEECH {
                 Cut::Silence
@@ -290,7 +276,7 @@ impl Segmenter {
                 let confirmed = *self
                     .end_decision
                     .get_or_insert_with(|| confirm_end(&self.audio));
-                if confirmed || self.quiet >= self.end_silence() + TURN_HOLD {
+                if confirmed || self.quiet >= END_SILENCE + TURN_HOLD {
                     Cut::Silence
                 } else {
                     return None;
@@ -350,9 +336,6 @@ mod tests {
         let mut segmenter = Segmenter::default();
         let now = Instant::now();
         assert_eq!(segmenter.end_silence_ms(), 500);
-        segmenter.set_language(Some("ja"));
-        assert_eq!(segmenter.end_silence_ms(), 1056);
-        segmenter.set_language(None);
         let speech = [0.01; 1536];
         let quiet = [0.0; 1536];
         for _ in 0..7 {
@@ -370,19 +353,20 @@ mod tests {
     }
 
     #[test]
-    fn only_detected_japanese_extends_the_pause_to_eleven_frames() {
-        for (language, expected_frames) in [(None, 6), (Some("en"), 6), (Some("ja"), 11)] {
+    fn gated_and_plain_segmentation_share_the_same_pause_threshold() {
+        for gated in [false, true] {
             let mut segmenter = Segmenter::default();
             let now = Instant::now();
-            segmenter.set_language(language);
             for _ in 0..2 {
                 assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
             }
-            for frame in 1..=expected_frames {
-                assert_eq!(
-                    segmenter.push(&[0.0; 1536], false, now).is_some(),
-                    frame == expected_frames
-                );
+            for frame in 1..=6 {
+                let job = if gated {
+                    segmenter.push_gated(&[0.0; 1536], false, now, |_| true)
+                } else {
+                    segmenter.push(&[0.0; 1536], false, now)
+                };
+                assert_eq!(job.is_some(), frame == 6, "gated: {gated}");
             }
         }
     }

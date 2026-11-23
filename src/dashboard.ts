@@ -154,7 +154,7 @@ export function bindDashboard(root: HTMLElement) {
         `${number.format(config.startProbability)} / ${number.format(config.keepProbability)}`,
         `${config.startFrames} / ${config.releaseFrames}`, number.format(config.silentRms),
         `${config.vadContextFrames} / ${config.vadThreads}`, `${ms(config.preRollMs)} / ${ms(config.trailingPadMs)}`,
-        `${ms(config.endSilenceMs)} / ${ms(config.japaneseEndSilenceMs)}`,
+        `${ms(config.endSilenceMs)}`,
         `${ms(config.minSpeechMs)} / ${ms(config.previewIntervalMs)}`,
         `${ms(config.longPhraseMs)} / ${ms(config.maxAudioMs)}`,
         config.smartTurn ? `${ms(config.turnHoldMs)} / ${number.format(config.turnThreshold)}` : '—',

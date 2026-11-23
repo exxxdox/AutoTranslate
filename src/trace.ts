@@ -12,7 +12,6 @@ export type PipelineConfig = {
   releaseFrames: number
   preRollMs: number
   endSilenceMs: number
-  japaneseEndSilenceMs: number
   trailingPadMs: number
   minSpeechMs: number
   previewIntervalMs: number
