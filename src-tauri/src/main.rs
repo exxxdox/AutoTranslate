@@ -695,9 +695,16 @@ fn tray_text(locale: Option<&str>) -> TrayText {
     }
 }
 
+// Tray follows the user-visible run state, not the worker thread: stop_run sets
+// "idle" immediately but keeps `run` alive until the pipeline thread exits, and
+// the later update_status("idle") is deduplicated, so a run-based label goes stale.
+fn tray_shows_stop(status: &Status) -> bool {
+    matches!(status.state, "starting" | "running")
+}
+
 fn update_tray(app: &AppHandle, control: &Control) {
     let text = tray_text(control.settings.locale.as_deref());
-    let running = control.run.is_some();
+    let running = tray_shows_stop(&control.status);
     if let Some(tray) = app.state::<Application>().tray.lock().unwrap().as_ref() {
         let _ = tray
             .toggle
@@ -957,6 +964,21 @@ mod tests {
         fs::remove_file(non_regular.join("keep.txt")).unwrap();
         fs::remove_dir(non_regular).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn tray_shows_stop_only_while_subtitles_are_being_started_or_run() {
+        use super::{Status, tray_shows_stop};
+        for (state, expected) in [
+            ("idle", false),
+            ("error", false),
+            ("starting", true),
+            ("running", true),
+        ] {
+            let mut status = Status::default();
+            status.state = state;
+            assert_eq!(tray_shows_stop(&status), expected, "state {state}");
+        }
     }
 
     #[test]
