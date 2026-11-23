@@ -20,11 +20,14 @@ export const dashboardMarkup = `
         <h2 id="dashboard-title" class="text-xl font-semibold" data-copy="dashboardPage"></h2>
         <p id="trace-status" class="status text-xs"></p>
       </div>
-      <dl class="dashboard-usage flex flex-wrap gap-1.5 text-xs">
-        ${usageFields.map(key => `<div class="flex items-center gap-2">
-          <dt class="muted" data-copy="${key}"></dt><dd id="usage-${key}" class="font-semibold tabular-nums">—</dd>
-        </div>`).join('')}
-      </dl>
+      <div class="flex flex-wrap items-center gap-2">
+        <button id="dashboard-toggle" class="button primary" type="button"></button>
+        <dl class="dashboard-usage flex flex-wrap gap-1.5 text-xs">
+          ${usageFields.map(key => `<div class="flex items-center gap-2">
+            <dt class="muted" data-copy="${key}"></dt><dd id="usage-${key}" class="font-semibold tabular-nums">—</dd>
+          </div>`).join('')}
+        </dl>
+      </div>
     </header>
     <section class="section pipeline-panel" aria-labelledby="flow-title">
       <h2 id="flow-title" data-copy="pipelineFlow" class="mb-2"></h2>
@@ -92,6 +95,7 @@ export function bindDashboard(root: HTMLElement) {
     key, text: id(`result-${key}-text`), meta: id(`result-${key}-meta`), model: id(`result-${key}-model`),
   }))
   const traceStatus = id('trace-status')
+  const toggle = id<HTMLButtonElement>('dashboard-toggle')
   const cutDetail = id('cut-detail')
   const vadLive = id('vad-live')
   const probabilityValue = id('vad-probability-value')
@@ -194,5 +198,5 @@ export function bindDashboard(root: HTMLElement) {
     animation.id = 'pipeline-pulse'
   }
 
-  return { render, pulse }
+  return { render, pulse, toggle }
 }

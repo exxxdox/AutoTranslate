@@ -182,6 +182,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const showSettings = byId('show-settings')
   const showDashboard = byId('show-dashboard')
   const dashboard = bindDashboard(dashboardPage)
+  const dashboardToggle = dashboard.toggle
   const preview = byId('preview')
   const statusLine = byId('status')
   const backendLine = byId('backend')
@@ -234,8 +235,8 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     const speechLanguages = formatSpeechLanguages(locale, status.detectedLanguage, status.supportedLanguages ?? [])
     detectedLanguage.textContent = speechLanguages.detected ?? message('noLanguageDetected')
     supportedLanguages.textContent = speechLanguages.supported || '—'
-    toggle.textContent = message(active ? 'stop' : 'start')
-    toggle.disabled = refresh.disabled = !desktop || pending !== null
+    toggle.textContent = dashboardToggle.textContent = message(active ? 'stop' : 'start')
+    toggle.disabled = dashboardToggle.disabled = refresh.disabled = !desktop || pending !== null
     asrModel.disabled = acceleration.disabled = !desktop || pending !== null || active
     cleanupButton.disabled = asrModel.disabled
     cleanupStatus.textContent = cleanupCount === null ? '' : cleanupCount === 0
@@ -458,14 +459,19 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   fontSize.addEventListener('change', () => onChange({ fontSize: fontSize.valueAsNumber }))
   opacity.addEventListener('change', () => onChange({ opacity: opacity.valueAsNumber / 100 }))
   position.addEventListener('change', () => onChange({ position: position.valueAsNumber }))
-  toggle.addEventListener('click', () => void run('toggle', async () => {
-    if (status.state === 'running' || status.state === 'starting') {
-      await invoke('stop')
-    } else if (await lastSave || await saveSettings()) {
-      await invoke('start')
-    }
-    await loadStatus()
-  }))
+  function toggleTranslation() {
+    void run('toggle', async () => {
+      if (status.state === 'running' || status.state === 'starting') {
+        await invoke('stop')
+      } else if (await lastSave || await saveSettings()) {
+        await invoke('start')
+      }
+      await loadStatus()
+    })
+  }
+
+  toggle.addEventListener('click', toggleTranslation)
+  dashboardToggle.addEventListener('click', toggleTranslation)
   refresh.addEventListener('click', () => void run('refresh', loadOptions))
   cleanupButton.addEventListener('click', () => {
     void run('cleanup', cleanUnusedModels).then(() => cleanupButton.focus())
