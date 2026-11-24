@@ -16,7 +16,7 @@ NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri �
 
 完成依赖安装并构建 Argos 工作进程后，在项目根目录运行 `pnpm tauri dev`。Tauri 会启动 Vite 和桌面程序，支持前端热更新和 Rust 重编译。若只看设置页布局，可运行 `pnpm dev`。
 
-`pnpm tauri dev` 和 `pnpm tauri build` 会加载 Visual Studio x64 工具，并为 VAD 的 Rust 绑定查找 `libclang.dll`。优先使用当前终端的 `LIBCLANG_PATH` 或现有 LLVM。没有可用的 DLL 时，通过 uv 把固定版本的构建依赖放在项目 `tmp/windows-tools`，该步骤首次可能需要网络。直接运行 `cargo test` 时，可手动把 `LIBCLANG_PATH` 指向已有 DLL 所在目录。
+`pnpm tauri dev` 和 `pnpm tauri build` 会加载 Visual Studio x64 工具。VAD 的 Rust 绑定在构建时需要 `libclang.dll`，由 `mise install` 安装的 `conda:libclang` 提供，构建脚本会自动在 PATH 中找到它。如需改用其他 LLVM，可把 `LIBCLANG_PATH` 指向对应的 DLL 目录。
 
 ## 推理加速
 

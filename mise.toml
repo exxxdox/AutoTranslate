@@ -1,0 +1,33 @@
+[tools]
+# 与 package.json engines、sidecar 的 Python 3.12 约束和当前开发机验证过的版本一致。
+node = "lts"
+pnpm = "12"
+# components 让新机器执行 mise install 时一并装上 rust-analyzer，供 LSP 使用。
+rust = { version = "1.100.0", components = ["rust-analyzer"] }
+python = "3.12.13"
+uv = "0.13.9"
+# whisper-rs-sys 的构建脚本调用 cmake 编译 whisper.cpp，并用 ninja 作为生成器。
+cmake = "4.5.1"
+ninja = "1.13.2"
+# VAD 的 bindgen 构建需要 libclang.dll；conda 包提供，scripts/tauri.mjs 通过 PATH 定位它。
+"conda:libclang" = "latest"
+
+[env]
+# 与 target 下已有的 CMakeCache 生成器一致；换生成器会导致 CMake 拒绝复用缓存。
+CMAKE_GENERATOR = "Ninja"
+
+[tasks.sidecar]
+description = "构建 PyInstaller sidecar 可执行文件"
+run = "pwsh -NoProfile -File scripts/build-sidecar.ps1"
+
+[tasks.dev]
+description = "启动 Tauri 开发模式（Vite 热更新 + Rust 重编译）"
+# debug 模式的 worker_path 只读取已存在的 sidecar exe，不会自动编译 Python。
+# depends = ["sidecar"]
+run = "pnpm tauri dev"
+
+[tasks.build]
+description = "构建 sidecar 和 NSIS 安装包"
+# 安装包要求 binaries 下已有 sidecar，因此先跑 PyInstaller 脚本再交给 Tauri。
+depends = ["sidecar"]
+run = "pnpm tauri build --config src-tauri/tauri.bundle.json"

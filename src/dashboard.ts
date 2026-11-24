@@ -1,5 +1,5 @@
 import { copy, type CopyKey } from './copy'
-import type { Settings, Status, Timing, Usage } from './desktop'
+import type { Settings, Status, Timing, Usage } from './state'
 import type { PipelineConfig, PipelineEvent, Trace } from './trace'
 
 const stations = ['capture', 'vadStation', 'segmentStation', 'asrStation', 'translationStation', 'outputStation'] as const
@@ -7,7 +7,7 @@ const timingFields = ['speechMs', 'segmentationMs', 'asrQueueMs', 'asrMs',
   'translationQueueMs', 'translationMs', 'dispatchMs', 'endToDispatchMs'] as const satisfies readonly (keyof Timing)[]
 const usageFields = ['cpu', 'memory', 'vram'] as const
 const rules = ['vadFrame', 'vadThresholds', 'vadGate', 'vadRms', 'vadWorker', 'preRollAndPad', 'silenceCut',
-  'minimumAndPreview', 'longAndMax', 'queueLimit'] as const
+  'minimumAndPreview', 'longAndMax', 'smartTurnGate', 'queueLimit'] as const
 const cuts = { preview: 'cutPreview', silence: 'cutSilence', longPause: 'cutLongPause', limit: 'cutLimit' } as const
 const routes = { passthrough: 'routeDirect', argos: 'routeArgos', hyMt: 'routeHyMt' } as const
 const stageStates = { working: 'stepWorking', done: 'stepDone', empty: 'stepEmpty', error: 'stepError' } as const
@@ -20,11 +20,14 @@ export const dashboardMarkup = `
         <h2 id="dashboard-title" class="text-xl font-semibold" data-copy="dashboardPage"></h2>
         <p id="trace-status" class="status text-xs"></p>
       </div>
-      <dl class="dashboard-usage flex flex-wrap gap-1.5 text-xs">
-        ${usageFields.map(key => `<div class="flex items-center gap-2">
-          <dt class="muted" data-copy="${key}"></dt><dd id="usage-${key}" class="font-semibold tabular-nums">—</dd>
-        </div>`).join('')}
-      </dl>
+      <div class="flex flex-wrap items-center gap-2">
+        <button id="dashboard-toggle" class="button primary" type="button"></button>
+        <dl class="dashboard-usage flex flex-wrap gap-1.5 text-xs">
+          ${usageFields.map(key => `<div class="flex items-center gap-2">
+            <dt class="muted" data-copy="${key}"></dt><dd id="usage-${key}" class="font-semibold tabular-nums">—</dd>
+          </div>`).join('')}
+        </dl>
+      </div>
     </header>
     <section class="section pipeline-panel" aria-labelledby="flow-title">
       <h2 id="flow-title" data-copy="pipelineFlow" class="mb-2"></h2>
@@ -92,6 +95,7 @@ export function bindDashboard(root: HTMLElement) {
     key, text: id(`result-${key}-text`), meta: id(`result-${key}-meta`), model: id(`result-${key}-model`),
   }))
   const traceStatus = id('trace-status')
+  const toggle = id<HTMLButtonElement>('dashboard-toggle')
   const cutDetail = id('cut-detail')
   const vadLive = id('vad-live')
   const probabilityValue = id('vad-probability-value')
@@ -109,7 +113,7 @@ export function bindDashboard(root: HTMLElement) {
     const ms = (duration: number) => `${number.format(duration)} ms`
     const fragment = (step: { segment: number; phase: 'draft' | 'final' }) =>
       `${t('fragment')} #${step.segment} · ${t(step.phase === 'draft' ? 'draftPhase' : 'finalPhase')}`
-    const { audio, segment, recognition, recognitionResult, translation, translationResult, dispatch } = trace
+    const { audio, segment, turn, recognition, recognitionResult, translation, translationResult, dispatch } = trace
     const live = status.state === 'running'
     const signal = live ? audio : undefined
     traceStatus.textContent = statusText
@@ -137,9 +141,12 @@ export function bindDashboard(root: HTMLElement) {
     })
     probability.value = signal?.probability ?? 0
     probabilityValue.textContent = signal ? `${number.format(signal.probability * 100)}%` : '—'
+    const turnState = turn
+      ? ` · ${t('smartTurnLive')} ${number.format(turn.probability * 100)}% ${t(turn.accepted ? 'turnAccepted' : 'turnHeld')}`
+      : ''
     vadLive.textContent = signal
-      ? `RMS ${number.format(signal.rms)} · ${t('vadGain')} ×${number.format(signal.gain)} · ${t('bufferedAudio')} ${ms(signal.bufferedMs)} · ${t('liveSilence')} ${ms(signal.silenceMs)} / ${ms(signal.endSilenceMs)}`
-      : t('noAudioSample')
+      ? `RMS ${number.format(signal.rms)} · ${t('vadGain')} ×${number.format(signal.gain)} · ${t('bufferedAudio')} ${ms(signal.bufferedMs)} · ${t('liveSilence')} ${ms(signal.silenceMs)} / ${ms(signal.endSilenceMs)}${turnState}`
+      : t('noAudioSample') + turnState
     cutDetail.textContent = segment
       ? `${fragment(segment)} · ${t(cuts[segment.cut])} · ${t('bufferedAudio')} ${ms(segment.audioMs)} · ${t('speechMs')} ${ms(segment.speechMs)} · ${t('queueDepth')} ${segment.pending}`
       : t('noCut')
@@ -151,9 +158,11 @@ export function bindDashboard(root: HTMLElement) {
         `${number.format(config.startProbability)} / ${number.format(config.keepProbability)}`,
         `${config.startFrames} / ${config.releaseFrames}`, number.format(config.silentRms),
         `${config.vadContextFrames} / ${config.vadThreads}`, `${ms(config.preRollMs)} / ${ms(config.trailingPadMs)}`,
-        `${ms(config.endSilenceMs)} / ${ms(config.japaneseEndSilenceMs)}`,
+        `${ms(config.endSilenceMs)}`,
         `${ms(config.minSpeechMs)} / ${ms(config.previewIntervalMs)}`,
-        `${ms(config.longPhraseMs)} / ${ms(config.maxAudioMs)}`, String(config.queueCapacity),
+        `${ms(config.longPhraseMs)} / ${ms(config.maxAudioMs)}`,
+        config.smartTurn ? `${ms(config.turnHoldMs)} / ${number.format(config.turnThreshold)}` : '—',
+        String(config.queueCapacity),
       ]
       rulesValues.forEach((node, index) => { node.textContent = parameters[index] })
     }
@@ -189,5 +198,5 @@ export function bindDashboard(root: HTMLElement) {
     animation.id = 'pipeline-pulse'
   }
 
-  return { render, pulse }
+  return { render, pulse, toggle }
 }

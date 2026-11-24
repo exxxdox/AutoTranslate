@@ -31,7 +31,8 @@ LANGUAGES = {
     'hungarian': 'hu', 'macedonian': 'mk', 'romanian': 'ro',
 }
 LANGUAGE_TAG = '<asr_text>'
-MAX_REQUEST = 550_000
+# A 15 s mono WAV is about 640 KiB of base64, so the old 10 s envelope is too small.
+MAX_REQUEST = 1_500_000
 MAX_RUNTIME_SIZE = 160 * 1024 * 1024
 
 
@@ -256,7 +257,8 @@ def transcribe(server, audio):
             {'type': 'input_audio', 'input_audio': {'data': audio, 'format': 'wav'}},
         ]}],
     })
-    with contextlib.closing(http.client.HTTPConnection('127.0.0.1', port, timeout=15)) as connection:
+    # A 15 s window can exceed the old 15 s HTTP budget on the high CPU preset.
+    with contextlib.closing(http.client.HTTPConnection('127.0.0.1', port, timeout=30)) as connection:
         connection.request('POST', '/v1/chat/completions', body, headers={
             'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
         })

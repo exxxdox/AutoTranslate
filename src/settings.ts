@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { copy, type CopyKey } from './copy'
 import { bindDashboard, dashboardMarkup } from './dashboard'
 import { defaults, modelDownloadState, modelGroups, setSubtitleStyle,
-  type ModelGroup, type ModelProgress, type ModelStatus, type Option, type Settings, type Status, type Timing, type Usage } from './desktop'
+  type ModelGroup, type ModelProgress, type ModelStatus, type Option, type Settings, type Status, type Timing, type Usage } from './state'
 import { formatSpeechLanguages, getLocale } from './presentation'
 import { applyTrace, emptyTrace, type PipelineConfig, type PipelineEvent } from './trace'
 
@@ -182,6 +182,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const showSettings = byId('show-settings')
   const showDashboard = byId('show-dashboard')
   const dashboard = bindDashboard(dashboardPage)
+  const dashboardToggle = dashboard.toggle
   const preview = byId('preview')
   const statusLine = byId('status')
   const backendLine = byId('backend')
@@ -226,15 +227,16 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     const errorText = errorCode && Object.hasOwn(copy[locale], errorCode) ? message(errorCode as CopyKey) : message('failed')
     const active = status.state === 'starting' || status.state === 'running'
     statusLine.textContent = !desktop ? message('browserOnly') : errorCode ? errorText : message(status.state)
-    const usingCpuFallback = !actionError && (errorCode === 'gpu_unavailable' || errorCode === 'gpu_fallback')
-    statusLine.dataset.state = errorCode && !usingCpuFallback ? 'error' : status.state
+    const degraded = !actionError && (
+      errorCode === 'gpu_unavailable' || errorCode === 'gpu_fallback' || errorCode === 'smart_turn_unavailable')
+    statusLine.dataset.state = errorCode && !degraded ? 'error' : status.state
     backendLine.hidden = !status.backend
     backendLine.textContent = status.backend ? message(status.backend === 'gpu' ? 'backendGpu' : 'backendCpu') : ''
     const speechLanguages = formatSpeechLanguages(locale, status.detectedLanguage, status.supportedLanguages ?? [])
     detectedLanguage.textContent = speechLanguages.detected ?? message('noLanguageDetected')
     supportedLanguages.textContent = speechLanguages.supported || '—'
-    toggle.textContent = message(active ? 'stop' : 'start')
-    toggle.disabled = refresh.disabled = !desktop || pending !== null
+    toggle.textContent = dashboardToggle.textContent = message(active ? 'stop' : 'start')
+    toggle.disabled = dashboardToggle.disabled = refresh.disabled = !desktop || pending !== null
     asrModel.disabled = acceleration.disabled = !desktop || pending !== null || active
     cleanupButton.disabled = asrModel.disabled
     cleanupStatus.textContent = cleanupCount === null ? '' : cleanupCount === 0
@@ -457,14 +459,19 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   fontSize.addEventListener('change', () => onChange({ fontSize: fontSize.valueAsNumber }))
   opacity.addEventListener('change', () => onChange({ opacity: opacity.valueAsNumber / 100 }))
   position.addEventListener('change', () => onChange({ position: position.valueAsNumber }))
-  toggle.addEventListener('click', () => void run('toggle', async () => {
-    if (status.state === 'running' || status.state === 'starting') {
-      await invoke('stop')
-    } else if (await lastSave || await saveSettings()) {
-      await invoke('start')
-    }
-    await loadStatus()
-  }))
+  function toggleTranslation() {
+    void run('toggle', async () => {
+      if (status.state === 'running' || status.state === 'starting') {
+        await invoke('stop')
+      } else if (await lastSave || await saveSettings()) {
+        await invoke('start')
+      }
+      await loadStatus()
+    })
+  }
+
+  toggle.addEventListener('click', toggleTranslation)
+  dashboardToggle.addEventListener('click', toggleTranslation)
   refresh.addEventListener('click', () => void run('refresh', loadOptions))
   cleanupButton.addEventListener('click', () => {
     void run('cleanup', cleanUnusedModels).then(() => cleanupButton.focus())

@@ -8,7 +8,7 @@ from zipfile import ZipFile
 from base64 import b64encode
 
 from models import checksum
-from qwen_asr import extract_runtime, runtime_directory, serve, transcription_updates
+from qwen_asr import MAX_REQUEST, extract_runtime, runtime_directory, serve, transcription_updates
 
 
 def events(*deltas):
@@ -17,6 +17,10 @@ def events(*deltas):
 
 
 class QwenStreamTest(unittest.TestCase):
+    def test_fifteen_second_audio_fits_the_request_line_limit(self):
+        wav = 44 + 15 * 16_000 * 2
+        self.assertLess((wav + 2) // 3 * 4, MAX_REQUEST)
+
     def test_takes_language_from_split_qwen_prefix_and_keeps_each_piece(self):
         output = list(transcription_updates(events(
             {'content': 'language Eng'}, {'content': 'lish<asr'}, {'content': '_text>Hel'},

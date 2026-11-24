@@ -2,9 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { delimiter, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 
-const root = fileURLToPath(new URL('..', import.meta.url))
 const args = process.argv.slice(2)
 
 function windowsToolchain() {
@@ -32,31 +30,12 @@ function windowsToolchain() {
   if (!process.env.CMAKE_GENERATOR && process.env.Path?.split(delimiter).some(dir => existsSync(join(dir, 'ninja.exe')))) {
     process.env.CMAKE_GENERATOR = 'Ninja'
   }
-
-  const toolDirectory = join(root, 'tmp', 'windows-tools')
-  const bundled = join(toolDirectory, 'clang', 'native')
-  const clangCandidates = [process.env.LIBCLANG_PATH,
-    ...[process.env.ProgramW6432, process.env.ProgramFiles].filter(Boolean).map(dir => join(dir, 'LLVM', 'bin')),
-    bundled, join(root, 'tmp', 'argos-venv', 'Lib', 'site-packages', 'clang', 'native'),
-  ]
-  const clangDirectory = clangCandidates.find(path => {
-    if (!path) return false
-    if (/(?:^|[\\/])(?:lib)?clang\.dll$/i.test(path)) return existsSync(path)
-    return ['libclang.dll', 'clang.dll'].some(dll => existsSync(join(path, dll)))
-  })
-  if (clangDirectory) {
-    process.env.LIBCLANG_PATH = clangDirectory
-  } else {
-    // Keep this build-time DLL outside the Argos runtime and the installation package.
-    const result = spawnSync('uv.exe', ['pip', 'install', '--python', '3.12', '--only-binary', ':all:',
-      '--target', toolDirectory, 'libclang==18.1.1'], {
-      stdio: 'inherit', env: { ...process.env, UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? join(root, 'tmp', 'uv-argos-cache') },
-    })
-    if (result.status !== 0 || !existsSync(join(bundled, 'libclang.dll'))) {
-      throw Error('Whisper needs libclang.dll. Install LLVM and set LIBCLANG_PATH, or make uv and Python 3.12 available.')
-    }
-    process.env.LIBCLANG_PATH = bundled
-  }
+  // libclang.dll comes from mise (conda:libclang); clang-sys only reads LIBCLANG_PATH, not PATH.
+  const hasLibclang = dir => existsSync(join(dir, 'libclang.dll'))
+  const clangDirectory = [process.env.LIBCLANG_PATH, ...process.env.Path?.split(delimiter) ?? []]
+    .filter(Boolean).find(hasLibclang)
+  if (!clangDirectory) throw Error('libclang.dll not found. Run `mise install` or set LIBCLANG_PATH.')
+  process.env.LIBCLANG_PATH = clangDirectory
 }
 
 try {

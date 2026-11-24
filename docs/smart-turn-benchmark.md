@@ -27,8 +27,17 @@ Smart Turn 比当前策略少误切 **43 处（相对减少 17.8%）**，多错�
 
 - 语料是 Kokoro v1.3 官方 100 段样本中筛出的 26 段单句，以及从 Koenami 提供的 Common Voice 日语录音中按说话人去重、哈希校验后筛出的 18 段单句。保留末尾有句号、问号或叹号且中间无句末标点的转录。将录音转为 16 kHz 单声道，按 10 ms RMS 裁剪两端并保留约 20 ms 边缘。裁剪后选 2.20–4.10 秒且有两个低能量切点的录音。Kokoro 单一真人朗读者，Common Voice 18 位说话人。 [Kokoro 样本及许可](https://github.com/kaiidams/Kokoro-Speech-Dataset#sample-data) · [Koenami 数据来源](https://github.com/transnavi/koenami#data-and-licenses)
 - 每条测试把一个句子分成三个连续片段，在原句约 23%–42% 和 57%–76% 的低能量位置各插一个停顿。再接一个独立句，以相同长度的停顿隔开，测试尾部留 1.7 秒静音。44 对连续句分别回放 650、800、950 ms 三种停顿，累计 132 对、264 处句中停顿、132 处独立句边界，回放音频 **22 分 28.6 秒**。
-- Silero 的实际 Rust 回放对每个 96 ms 更新输出语音判定，四种策略共享这批判定。当前策略的模拟器逐片段比对 Rust 原程序的定稿时刻、最后语音时刻和输出音频长度，全部一致。固定等待和 Smart Turn 均保留现有约 8 秒后的短停顿切分，以及 10 秒音频上限。Smart Turn 在第 6 个非语音帧运行一次，使用当前片段截至当时的原始 PCM，截取最近 8 秒，不足则左补零。概率高于 0.5 时定稿，否则允许继续等至第 12 个非语音帧。语音恢复后，下一次停顿重新判定。 [Pipecat 本地推理实现](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/audio/turn/smart_turn/local_smart_turn_v3.py)
+- Silero 的实际 Rust 回放对每个 96 ms 更新输出语音判定，四种策略共享这批判定。当前策略的模拟器逐片段比对 Rust 原程序的定稿时刻、最后语音时刻和输出音频长度，全部一致。固定等待和 Smart Turn 均保留现有约 8 秒后的短停顿切分，以及当时的 10 秒音频上限。Smart Turn 在第 6 个非语音帧运行一次，使用当前片段截至当时的原始 PCM，截取最近 8 秒，不足则左补零。概率高于 0.5 时定稿，否则允许继续等至第 12 个非语音帧。语音恢复后，下一次停顿重新判定。 [Pipecat 本地推理实现](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/audio/turn/smart_turn/local_smart_turn_v3.py)
 - 边界匹配允许定稿时刻在停顿起点前 1 帧至停顿终点后 1 帧，且最后一帧语音在停顿起点前 3 帧至后 1 帧。未命中的独立句边界包含晚切与找不到对应定稿的情况。宽松重算放宽最后语音时刻的下界。延迟从参考停顿起点计算到定稿，只在两条策略都命中的同一边界上配对。
 - 测试使用 ONNX Runtime 1.23.2、Pipecat 1.16.0 官方 NumPy 预处理和 `smart-turn-v3.2-cpu.onnx`。CPU 权重 SHA-256 为 `2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f`。回放脚本、原始事件、模型分数和计时位于本工作区 `tmp/smart-turn`。 [Smart Turn v3.2 CPU 权重](https://huggingface.co/pipecat-ai/smart-turn-v3/blob/main/smart-turn-v3.2-cpu.onnx)
 
 从两套语料和三种停顿各抽取前四对句子重新回放，四种策略的定稿事件和 Smart Turn 的模型分数均复现。语音来自真人录音，句中停顿和句间间隔是受控插入的。自然会话、游戏串音、实际字幕译文和实时端到端延迟尚未验证。
+
+## 实现说明（2026-11-23）
+
+应用现在默认启用 Smart Turn v3.2 门控，并把连续语音上限从 10 秒改为 15 秒。生产策略与上面的实测口径有一处差异：
+
+- 实测与生产都在**第 6 个静音帧**（约 576 ms）运行 Smart Turn，日语也按 6 帧处理；拒绝后再等最多 6 帧（576 ms）。
+- 切段门限与语言无关。日语不再单独延长到第 11 帧（1,056 ms），句中停顿由 Smart Turn 和日语字幕拼接共同处理。
+- 因此上表 “当前策略（约 576 ms）” 的 241 处误切可作为统一门限后的基线；旧日语 11 帧门限没有在本次实测中覆盖。
+- Smart Turn 模型缺失、超时（500 ms）或推理失败时，立即回退固定静音门限，并停用到会话结束。

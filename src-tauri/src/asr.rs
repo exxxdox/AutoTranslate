@@ -1,4 +1,4 @@
-use crate::translation::worker_command;
+use crate::worker;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -86,7 +86,7 @@ impl Asr {
         acceleration: Acceleration,
         stop: &AtomicBool,
     ) -> Result<(Self, Backend, Option<&'static str>), &'static str> {
-        let mut child = worker_command(executable)
+        let mut child = worker::command(executable)
             .arg("--qwen-asr")
             .arg(models)
             .args([
@@ -152,7 +152,8 @@ impl Asr {
         let audio = STANDARD.encode(pcm_wav(samples));
         let input = self.input.as_mut().ok_or("asr_failed")?;
         writeln!(input, "{}", json!({"id": id, "audio": audio})).map_err(|_| "asr_failed")?;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // Must stay above the sidecar's 30 s HTTP timeout for a 15 s audio window.
+        let deadline = Instant::now() + Duration::from_secs(35);
         loop {
             let reply = self.receive(id, stop, deadline)?;
             let result = Recognition {

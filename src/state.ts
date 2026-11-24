@@ -13,7 +13,7 @@ export type Option = { id: string; name: string }
 
 export type ModelProgress = { file: string; downloaded: number; total: number }
 
-export const modelGroups = ['vad', 'recognition', 'runtime', 'gpuRuntime', 'liveTranslation', 'finalTranslation'] as const
+export const modelGroups = ['vad', 'smartTurn', 'recognition', 'runtime', 'gpuRuntime', 'liveTranslation', 'finalTranslation'] as const
 export type ModelGroup = typeof modelGroups[number]
 export type ModelStatus = { ready: boolean; installed: number; total: number }
 

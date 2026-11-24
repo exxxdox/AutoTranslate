@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test tests/frontend.test.ts",
+    "test": "node --test \"tests/*.test.ts\"",
     "tauri": "node scripts/tauri.mjs"
   },
   "dependencies": {

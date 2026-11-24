@@ -113,9 +113,11 @@ pub const TRAILING_PAD: usize = 3_200;
 pub const MIN_SPEECH: usize = 2_400;
 pub const PREVIEW_INTERVAL: usize = 12_800;
 pub const LONG_PHRASE: usize = 128_000;
-pub const MAX_AUDIO: usize = 160_000;
+pub const MAX_AUDIO: usize = 240_000;
+// Six 96 ms frames give Smart Turn one extra chance to reject a mid-sentence pause.
+pub const TURN_HOLD: usize = 6 * 1_536;
+// One pause threshold for every language: Smart Turn decides whether a pause ends a sentence.
 pub const END_SILENCE: usize = 8_000;
-pub const JAPANESE_END_SILENCE: usize = 16_896;
 
 pub fn samples_to_ms(samples: usize) -> usize {
     samples * 1000 / SAMPLE_RATE
@@ -200,24 +202,12 @@ pub struct Segmenter {
     last_preview: usize,
     speech_start: Option<Instant>,
     speech_end: Option<Instant>,
-    japanese: bool,
+    end_decision: Option<bool>,
 }
 
 impl Segmenter {
-    pub fn set_language(&mut self, language: Option<&str>) {
-        self.japanese = language == Some("ja");
-    }
-
-    fn end_silence(&self) -> usize {
-        if self.japanese {
-            JAPANESE_END_SILENCE
-        } else {
-            END_SILENCE
-        }
-    }
-
     pub fn end_silence_ms(&self) -> usize {
-        samples_to_ms(self.end_silence())
+        samples_to_ms(END_SILENCE)
     }
 
     pub fn buffered_ms(&self) -> usize {
@@ -228,12 +218,29 @@ impl Segmenter {
         samples_to_ms(self.quiet)
     }
 
+    pub fn segment_id(&self) -> u64 {
+        self.segment
+    }
+
     pub fn push(
         &mut self,
         samples: &[f32],
         speech: bool,
         observed_at: Instant,
     ) -> Option<AudioJob> {
+        self.push_gated(samples, speech, observed_at, |_| true)
+    }
+
+    pub fn push_gated(
+        &mut self,
+        samples: &[f32],
+        speech: bool,
+        observed_at: Instant,
+        mut confirm_end: impl FnMut(&[f32]) -> bool,
+    ) -> Option<AudioJob> {
+        if speech {
+            self.end_decision = None;
+        }
         if self.audio.is_empty() && !speech {
             self.preroll.extend_from_slice(samples);
             // 300 ms covers the two-frame start delay plus VAD latency without clipping onsets.
@@ -258,16 +265,29 @@ impl Segmenter {
         }
         let short_pause_in_long_phrase = self.audio.len().saturating_sub(self.quiet) >= LONG_PHRASE
             && self.quiet >= TRAILING_PAD;
-        // Extra context bridges Japanese clause pauses. Both modes keep the 10 s ASR limit.
-        let cut = if self.quiet >= self.end_silence() {
-            Cut::Silence
+        let over_limit = self.audio.len() + samples.len() > MAX_AUDIO;
+        let cut = if over_limit {
+            Cut::Limit
+        } else if self.quiet >= END_SILENCE {
+            // Noise bursts shorter than the minimum speech length never reach transcription.
+            if self.voiced < MIN_SPEECH {
+                Cut::Silence
+            } else {
+                let confirmed = *self
+                    .end_decision
+                    .get_or_insert_with(|| confirm_end(&self.audio));
+                if confirmed || self.quiet >= END_SILENCE + TURN_HOLD {
+                    Cut::Silence
+                } else {
+                    return None;
+                }
+            }
         } else if short_pause_in_long_phrase {
             Cut::LongPause
-        } else if self.audio.len() + samples.len() > MAX_AUDIO {
-            Cut::Limit
         } else {
             return None;
         };
+        self.end_decision = None;
         // Keep weak trailing consonants that the VAD may have classified as silence.
         self.audio.truncate(
             self.audio
@@ -316,9 +336,6 @@ mod tests {
         let mut segmenter = Segmenter::default();
         let now = Instant::now();
         assert_eq!(segmenter.end_silence_ms(), 500);
-        segmenter.set_language(Some("ja"));
-        assert_eq!(segmenter.end_silence_ms(), 1056);
-        segmenter.set_language(None);
         let speech = [0.01; 1536];
         let quiet = [0.0; 1536];
         for _ in 0..7 {
@@ -336,19 +353,20 @@ mod tests {
     }
 
     #[test]
-    fn only_detected_japanese_extends_the_pause_to_eleven_frames() {
-        for (language, expected_frames) in [(None, 6), (Some("en"), 6), (Some("ja"), 11)] {
+    fn gated_and_plain_segmentation_share_the_same_pause_threshold() {
+        for gated in [false, true] {
             let mut segmenter = Segmenter::default();
             let now = Instant::now();
-            segmenter.set_language(language);
             for _ in 0..2 {
                 assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
             }
-            for frame in 1..=expected_frames {
-                assert_eq!(
-                    segmenter.push(&[0.0; 1536], false, now).is_some(),
-                    frame == expected_frames
-                );
+            for frame in 1..=6 {
+                let job = if gated {
+                    segmenter.push_gated(&[0.0; 1536], false, now, |_| true)
+                } else {
+                    segmenter.push(&[0.0; 1536], false, now)
+                };
+                assert_eq!(job.is_some(), frame == 6, "gated: {gated}");
             }
         }
     }
@@ -461,25 +479,118 @@ mod tests {
         for _ in 0..4 {
             assert!(segmenter.push(&[0.0; 1536], false, now).is_none());
         }
-        for _ in 0..100 {
-            assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        let mut job = None;
+        for _ in 0..200 {
+            job = segmenter.push(&[0.05; 1536], true, now);
+            if job.is_some() {
+                break;
+            }
         }
-        let job = segmenter.push(&[0.05; 1536], true, now).unwrap();
-        assert_eq!(job.samples.len(), 4800 + 101 * 1536);
+        let job = job.expect("segment closes at the length limit");
+        assert_eq!(job.samples.len(), 4800 + 153 * 1536);
     }
 
     #[test]
-    fn segmenter_cuts_a_long_utterance_at_ten_seconds() {
+    fn segmenter_cuts_a_long_utterance_at_fifteen_seconds() {
         let mut segmenter = Segmenter::default();
         let mut job = None;
-        for _ in 0..100 {
+        for _ in 0..200 {
             job = segmenter.push(&voiced(), true, Instant::now());
             if job.is_some() {
                 break;
             }
         }
         let job = job.expect("segment closes at the length limit");
-        assert_eq!(job.samples.len(), 160_000);
-        assert_eq!(job.speech_ms, 10_000);
+        assert_eq!(job.samples.len(), 240_000);
+        assert_eq!(job.speech_ms, 15_000);
+    }
+
+    #[test]
+    fn smart_turn_acceptance_keeps_the_existing_pause_cut() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            assert!(
+                segmenter
+                    .push_gated(&[0.05; 1536], true, now, |_| panic!("speech must not gate"))
+                    .is_none()
+            );
+        }
+        let mut calls = 0;
+        let mut job = None;
+        for frame in 1..=6 {
+            job = segmenter.push_gated(&[0.0; 1536], false, now, |_| {
+                calls += 1;
+                true
+            });
+            assert_eq!(job.is_some(), frame == 6);
+        }
+        assert_eq!(calls, 1);
+        assert!(matches!(job.unwrap().cut, Cut::Silence));
+    }
+
+    #[test]
+    fn smart_turn_rejection_holds_the_pause_until_the_maximum() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            assert!(
+                segmenter
+                    .push_gated(&[0.05; 1536], true, now, |_| true)
+                    .is_none()
+            );
+        }
+        let mut calls = 0;
+        let mut job = None;
+        for frame in 1..=12 {
+            job = segmenter.push_gated(&[0.0; 1536], false, now, |_| {
+                calls += 1;
+                false
+            });
+            assert_eq!(job.is_some(), frame == 12);
+        }
+        assert_eq!(calls, 1);
+        assert!(matches!(job.unwrap().cut, Cut::Silence));
+    }
+
+    #[test]
+    fn speech_resumes_after_a_rejected_pause_and_asks_again() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            assert!(
+                segmenter
+                    .push_gated(&[0.05; 1536], true, now, |_| true)
+                    .is_none()
+            );
+        }
+        let mut calls = 0;
+        for _ in 0..6 {
+            assert!(
+                segmenter
+                    .push_gated(&[0.0; 1536], false, now, |_| {
+                        calls += 1;
+                        false
+                    })
+                    .is_none()
+            );
+        }
+        assert_eq!(calls, 1);
+        assert!(
+            segmenter
+                .push_gated(&[0.05; 1536], true, now, |_| panic!("speech must not gate"))
+                .is_none()
+        );
+        for _ in 0..6 {
+            assert!(
+                segmenter
+                    .push_gated(&[0.0; 1536], false, now, |_| {
+                        calls += 1;
+                        false
+                    })
+                    .is_none()
+            );
+        }
+        assert_eq!(calls, 2);
     }
 }

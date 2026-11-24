@@ -1,5 +1,8 @@
 use crate::asr::{Acceleration, Asr, AsrModel, Backend, Recognition};
 use crate::core::{self, AudioJob, Gate, Queue, Segmenter, SpeechGate, samples_to_ms};
+use crate::japanese::JapaneseContinuation;
+use crate::job::{Job, Text};
+use crate::smart_turn::SmartTurn;
 use crate::timing::SegmentClock;
 use crate::translation::{TranslationError, Translator};
 use serde::Serialize;
@@ -19,6 +22,9 @@ const FRAME: usize = VAD_WINDOWS_PER_FRAME * VAD_WINDOW;
 const VAD_CONTEXT_FRAMES: usize = 4;
 const VAD_THREADS: i32 = 1;
 const QUEUE_CAPACITY: usize = 16;
+// Smart Turn can block the audio loop for a few frames; keep enough capture packets buffered.
+const PACKET_CAPACITY: usize = 64;
+const TURN_THRESHOLD: f32 = 0.5;
 const TRACE_INTERVAL: Duration = Duration::from_millis(200);
 const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
 /// Subtitle languages with bundled translation support. Keep in sync with the Argos worker.
@@ -71,12 +77,14 @@ pub fn config() -> serde_json::Value {
         "releaseFrames": core::RELEASE_FRAMES,
         "preRollMs": samples_to_ms(core::PRE_ROLL),
         "endSilenceMs": samples_to_ms(core::END_SILENCE),
-        "japaneseEndSilenceMs": samples_to_ms(core::JAPANESE_END_SILENCE),
         "trailingPadMs": samples_to_ms(core::TRAILING_PAD),
         "minSpeechMs": samples_to_ms(core::MIN_SPEECH),
         "previewIntervalMs": samples_to_ms(core::PREVIEW_INTERVAL),
         "longPhraseMs": samples_to_ms(core::LONG_PHRASE),
         "maxAudioMs": samples_to_ms(core::MAX_AUDIO),
+        "turnHoldMs": samples_to_ms(core::TURN_HOLD),
+        "turnThreshold": TURN_THRESHOLD,
+        "smartTurn": true,
         "queueCapacity": QUEUE_CAPACITY
     })
 }
@@ -113,6 +121,11 @@ pub enum TraceData {
         cut: &'static str,
         pending: usize,
     },
+    Turn {
+        segment: u64,
+        probability: f32,
+        accepted: bool,
+    },
     Recognition {
         segment: u64,
         phase: &'static str,
@@ -140,177 +153,6 @@ fn trace_text(text: &str) -> Option<String> {
     let trimmed = text.trim();
     // shortcut: cap diagnostic previews at 512 characters, extend if the board needs transcripts.
     (!trimmed.is_empty()).then(|| trimmed.chars().take(512).collect())
-}
-
-struct Job<T> {
-    session: u64,
-    segment: u64,
-    revision: u64,
-    draft_deadline: Option<Instant>,
-    clock: Option<SegmentClock>,
-    data: T,
-}
-
-impl<T> Job<T> {
-    fn with_data<U>(self, data: U) -> Job<U> {
-        Job {
-            session: self.session,
-            segment: self.segment,
-            revision: self.revision,
-            draft_deadline: self.draft_deadline,
-            clock: self.clock,
-            data,
-        }
-    }
-
-    fn live(&self, session: &AtomicU64) -> bool {
-        self.session == session.load(Relaxed)
-            && self
-                .draft_deadline
-                .is_none_or(|deadline| Instant::now() < deadline)
-    }
-}
-
-struct Text {
-    language: String,
-    value: String,
-}
-
-#[derive(Default)]
-struct JapaneseContinuation {
-    pending: Option<JapaneseTail>,
-}
-
-struct JapaneseTail {
-    job: Job<Text>,
-    speech_end: Instant,
-    deadline: Instant,
-}
-
-impl JapaneseContinuation {
-    fn take_ready(&mut self, session: u64, now: Instant) -> Option<Job<Text>> {
-        let pending = self.pending.as_ref()?;
-        if pending.job.session != session {
-            self.pending = None;
-        } else if now >= pending.deadline {
-            return self
-                .pending
-                .take()
-                .and_then(|tail| finish_japanese(tail.job));
-        }
-        None
-    }
-
-    fn accept(
-        &mut self,
-        mut job: Job<Text>,
-        forced: bool,
-        (speech_start, speech_end): (Instant, Instant),
-        now: Instant,
-        mut send: impl FnMut(Job<Text>),
-    ) {
-        if let Some(expired) = self.take_ready(job.session, now) {
-            send(expired);
-        }
-        let japanese = job.data.language == "ja";
-        if let Some(pending) = &self.pending {
-            // Use audio timestamps, since adjacent queued recognitions can arrive in a burst.
-            if japanese
-                && job.segment == pending.job.segment + 1
-                && speech_start.saturating_duration_since(pending.speech_end)
-                    <= Duration::from_millis(1500)
-            {
-                // An unfinished sentence keeps its row. A bare connector prefixes a new one.
-                job.data.value = format!(
-                    "{}、{}",
-                    trim_japanese_punctuation(&pending.job.data.value),
-                    job.data.value
-                );
-                if pending.job.clock.is_some() {
-                    job.segment = pending.job.segment;
-                }
-                if let Some(clock) = job.clock.take() {
-                    let previous = self.pending.take().and_then(|tail| tail.job.clock);
-                    job.clock = Some(match previous {
-                        Some(previous) => clock.joining(previous),
-                        None => clock,
-                    });
-                }
-                if let Some(job) = finish_japanese(job) {
-                    send(job);
-                }
-                return;
-            }
-            if let Some(previous) = self
-                .pending
-                .take()
-                .and_then(|tail| finish_japanese(tail.job))
-            {
-                send(previous);
-            }
-        }
-        if !japanese {
-            send(job);
-            return;
-        }
-        // Hold clearly unfinished forced cuts and dangling conjunctions for one more window.
-        let complete_end = japanese_subtitle_end(&job.data.value);
-        let connective = complete_end < job.data.value.len();
-        let incomplete = forced
-            && ["ために", "ので", "にもかかわらず", "であれば"]
-                .iter()
-                .any(|suffix| trim_japanese_punctuation(&job.data.value).ends_with(suffix));
-        if job.clock.is_some() && (connective || incomplete) {
-            if connective && complete_end > 0 {
-                let suffix = job.data.value.split_off(complete_end);
-                let next = Job {
-                    session: job.session,
-                    segment: job.segment,
-                    revision: 0,
-                    draft_deadline: None,
-                    clock: None,
-                    data: Text {
-                        language: "ja".into(),
-                        value: suffix.trim_start().to_owned(),
-                    },
-                };
-                // Release the complete prefix without waiting on a connector.
-                send(job);
-                job = next;
-            }
-            self.pending = Some(JapaneseTail {
-                job,
-                speech_end,
-                deadline: now + Duration::from_secs(4),
-            });
-        } else if let Some(job) = finish_japanese(job) {
-            send(job);
-        }
-    }
-}
-
-fn finish_japanese(mut job: Job<Text>) -> Option<Job<Text>> {
-    job.data
-        .value
-        .truncate(japanese_subtitle_end(&job.data.value));
-    (!job.data.value.is_empty()).then_some(job)
-}
-
-fn trim_japanese_punctuation(text: &str) -> &str {
-    text.trim_end_matches(|c: char| c.is_whitespace() || "。！？、!?.,，".contains(c))
-}
-
-fn japanese_subtitle_end(text: &str) -> usize {
-    let body = trim_japanese_punctuation(text);
-    let start = body.rfind(['。', '！', '？', '!', '?']).map_or(0, |index| {
-        index + body[index..].chars().next().unwrap().len_utf8()
-    });
-    // A bare conjunction at the end of a decode is not a subtitle on its own.
-    if matches!(body[start..].trim(), "しかし" | "ただし" | "ところが") {
-        text[..start].trim_end().len()
-    } else {
-        text.len()
-    }
 }
 
 enum Output {
@@ -363,9 +205,14 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
     let mut vad = WhisperVadContext::new(vad_bytes, vad_params).map_err(|_| "asr_failed")?;
     let translator =
         Translator::start(worker, model_dir, acceleration, stop).map_err(translation_status)?;
+    // Smart Turn is an optional quality gate; a missing model falls back to the pause threshold.
+    let mut smart_turn = SmartTurn::start(worker, model_dir, stop).ok();
+    let mut turn_warning = smart_turn.is_none().then_some("smart_turn_unavailable");
 
-    let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(32);
+    let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(PACKET_CAPACITY);
     let (output_tx, output_rx) = mpsc::channel::<Output>();
+    // The translate thread owns output_tx; the main loop keeps its own sender for fallback status.
+    let loop_output = output_tx.clone();
     let asr_jobs = Mutex::new(Queue::<Job<AudioJob>>::new(QUEUE_CAPACITY));
     let translation_jobs = Mutex::new(Queue::<Job<Text>>::new(QUEUE_CAPACITY));
     let capture_generation = AtomicU64::new(0);
@@ -420,7 +267,10 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 output_tx,
             )
         });
-        emit(Event::Running(backend, acceleration_warning));
+        emit(Event::Running(
+            backend,
+            acceleration_warning.or(turn_warning),
+        ));
 
         let mut gate = Gate::new(active_session);
         let mut segmenter = Segmenter::default();
@@ -443,12 +293,15 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                         && generation == capture_generation.load(Relaxed)
                         && detected_session == session.load(Relaxed) =>
                     {
-                        segmenter.set_language(Some(&language));
+                        // Detection drives subtitle stitching and the UI only; segmentation is language-independent.
                         emit(Event::DetectedLanguage(Some(language)));
                     }
                     Output::Warning(code) => emit(Event::Running(
                         backend,
-                        (!code.is_empty()).then_some(code).or(acceleration_warning),
+                        (!code.is_empty())
+                            .then_some(code)
+                            .or(acceleration_warning)
+                            .or(turn_warning),
                     )),
                     Output::CpuFallback => {
                         backend = Backend::Cpu;
@@ -560,7 +413,39 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 }
                 let probabilities = vad.probabilities();
                 let speech = speech_gate.update(frame, probabilities);
-                let final_audio = segmenter.push(frame, speech, packet.timestamp);
+                let mut turn_failed = false;
+                let mut turn_score = None;
+                let final_audio = match smart_turn.as_mut() {
+                    Some(turn) => segmenter.push_gated(frame, speech, packet.timestamp, |audio| {
+                        match turn.probability(audio, stop) {
+                            Ok(probability) => {
+                                turn_score = Some(probability);
+                                probability >= TURN_THRESHOLD
+                            }
+                            Err(_) => {
+                                turn_failed = true;
+                                true
+                            }
+                        }
+                    }),
+                    None => segmenter.push(frame, speech, packet.timestamp),
+                };
+                if turn_failed {
+                    // A dead worker must not add a 500 ms stall to every pause.
+                    smart_turn = None;
+                    turn_warning = Some("smart_turn_unavailable");
+                    let _ = loop_output.send(Output::Warning("smart_turn_unavailable"));
+                }
+                if let Some(probability) = turn_score {
+                    emit(Event::Trace(Trace {
+                        session: active_session,
+                        data: TraceData::Turn {
+                            segment: segmenter.segment_id(),
+                            probability,
+                            accepted: probability >= TURN_THRESHOLD,
+                        },
+                    }));
+                }
                 let now = Instant::now();
                 if last_audio_trace.is_none_or(|last| now.duration_since(last) >= TRACE_INTERVAL) {
                     last_audio_trace = Some(now);
@@ -974,178 +859,6 @@ mod tests {
         assert_eq!(value["text"].as_str().unwrap().chars().count(), 512);
     }
     use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
-
-    fn recognized_job(
-        session: u64,
-        segment: u64,
-        language: &str,
-        value: &str,
-        final_result: bool,
-        now: Instant,
-    ) -> Job<Text> {
-        Job {
-            session,
-            segment,
-            revision: 0,
-            draft_deadline: (!final_result).then_some(now + Duration::from_secs(1)),
-            clock: final_result.then(|| SegmentClock::new(session, segment, 800, now, now)),
-            data: Text {
-                language: language.into(),
-                value: value.into(),
-            },
-        }
-    }
-
-    #[test]
-    fn japanese_forced_break_joins_the_next_draft_and_final_on_the_original_row() {
-        let now = Instant::now();
-        let mut continuation = JapaneseContinuation::default();
-        let mut jobs = Vec::new();
-        continuation.accept(
-            recognized_job(1, 4, "ja", "守り抜くがために。", true, now),
-            true,
-            (now, now),
-            now,
-            |job| jobs.push(job),
-        );
-        assert!(jobs.is_empty());
-        continuation.accept(
-            recognized_job(1, 5, "ja", "数百年も。", false, now),
-            false,
-            (now, now),
-            now,
-            |job| jobs.push(job),
-        );
-        continuation.accept(
-            recognized_job(1, 5, "ja", "数百年も続いた。", true, now),
-            false,
-            (now, now),
-            now,
-            |job| jobs.push(job),
-        );
-        assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs[0].data.value, "守り抜くがために、数百年も。");
-        assert_eq!(jobs[1].data.value, "守り抜くがために、数百年も続いた。");
-        assert!(jobs.iter().all(|job| job.segment == 4));
-        assert!(jobs[0].clock.is_none());
-        assert!(jobs[1].clock.is_some());
-    }
-
-    #[test]
-    fn japanese_continuation_expires_or_flushes_on_a_different_language() {
-        let now = Instant::now();
-        let mut continuation = JapaneseContinuation::default();
-        let mut jobs = Vec::new();
-        let previous = || recognized_job(1, 4, "ja", "守るために。", true, now);
-        continuation.accept(previous(), true, (now, now), now, |job| jobs.push(job));
-        assert!(continuation.take_ready(1, now).is_none());
-        let expired = continuation
-            .take_ready(1, now + Duration::from_secs(5))
-            .unwrap();
-        assert_eq!(expired.data.value, "守るために。");
-
-        continuation.accept(previous(), true, (now, now), now, |job| jobs.push(job));
-        continuation.accept(
-            recognized_job(1, 5, "en", "Hello.", true, now),
-            false,
-            (now, now),
-            now,
-            |job| jobs.push(job),
-        );
-        assert_eq!(
-            jobs.iter().map(|job| job.segment).collect::<Vec<_>>(),
-            [4, 5]
-        );
-        assert_eq!(jobs[1].data.value, "Hello.");
-
-        continuation.accept(previous(), true, (now, now), now, |_| {
-            panic!("unexpected early final")
-        });
-        assert!(
-            continuation
-                .take_ready(2, now + Duration::from_secs(5))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn japanese_trailing_connector_does_not_become_a_final_subtitle() {
-        let now = Instant::now();
-        let mut continuation = JapaneseContinuation::default();
-        let mut jobs = Vec::new();
-        continuation.accept(
-            recognized_job(1, 4, "ja", "渡すわけにはまいらん。しかし。", true, now),
-            false,
-            (now, now),
-            now,
-            |job| jobs.push(job),
-        );
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].data.value, "渡すわけにはまいらん。");
-        assert!(
-            continuation
-                .take_ready(1, now + Duration::from_secs(5))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn japanese_connector_after_a_complete_sentence_prefixes_the_next_row() {
-        let now = Instant::now();
-        let mut continuation = JapaneseContinuation::default();
-        let mut jobs = Vec::new();
-        continuation.accept(
-            recognized_job(1, 4, "ja", "渡せない。しかし。", true, now),
-            false,
-            (now, now),
-            now,
-            |job| jobs.push(job),
-        );
-        continuation.accept(
-            recognized_job(1, 5, "ja", "考えている。", true, now),
-            false,
-            (now, now),
-            now,
-            |job| jobs.push(job),
-        );
-        assert_eq!(
-            jobs.iter().map(|job| job.segment).collect::<Vec<_>>(),
-            [4, 5]
-        );
-        assert_eq!(jobs[0].data.value, "渡せない。");
-        assert_eq!(jobs[1].data.value, "しかし、考えている。");
-    }
-
-    #[test]
-    fn japanese_connector_keeps_its_words_only_with_nearby_speech() {
-        let now = Instant::now();
-        for (gap, expected) in [(500, vec!["しかし、続いた。"]), (2500, vec!["続いた。"])]
-        {
-            let mut continuation = JapaneseContinuation::default();
-            let mut jobs = Vec::new();
-            continuation.accept(
-                recognized_job(1, 4, "ja", "しかし。", true, now),
-                false,
-                (now, now),
-                now,
-                |job| jobs.push(job),
-            );
-            let speech_start = now + Duration::from_millis(gap);
-            continuation.accept(
-                recognized_job(1, 5, "ja", "続いた。", true, speech_start),
-                false,
-                (speech_start, speech_start),
-                now,
-                |job| jobs.push(job),
-            );
-            assert_eq!(
-                jobs.iter()
-                    .map(|job| job.data.value.as_str())
-                    .collect::<Vec<_>>(),
-                expected
-            );
-        }
-    }
 
     #[test]
     fn a_sixteen_segment_backlog_keeps_every_final_live_in_order() {

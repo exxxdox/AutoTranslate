@@ -31,6 +31,7 @@ try {
         --add-data "${modelsManifest}:." --add-binary "${sentencePieceDlls}:sentencepiece.libs" `
         --collect-data opencc --collect-data sacremoses `
         --collect-data argostranslate --collect-binaries ctranslate2 `
+        --collect-data onnxruntime --collect-binaries onnxruntime `
         --exclude-module spacy --exclude-module stanza sidecar/worker.py
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller could not build the Argos sidecar.' }
 } finally {
