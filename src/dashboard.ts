@@ -1,5 +1,5 @@
 import { copy, type CopyKey } from './copy'
-import type { Settings, Status, Timing, Usage } from './desktop'
+import type { Settings, Status, Timing, Usage } from './state'
 import type { PipelineConfig, PipelineEvent, Trace } from './trace'
 
 const stations = ['capture', 'vadStation', 'segmentStation', 'asrStation', 'translationStation', 'outputStation'] as const

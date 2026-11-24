@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { defaults, setSubtitleStyle, type Settings } from './desktop'
+import { defaults, setSubtitleStyle, type Settings } from './state'
 import { rollSubtitles, type Subtitle, type SubtitleRoll } from './presentation'
 
 export async function renderOverlay(root: HTMLElement, desktop: boolean) {

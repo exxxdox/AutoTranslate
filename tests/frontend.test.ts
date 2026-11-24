@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { formatSpeechLanguages, getLocale, nextSubtitle, rollSubtitles, type Subtitle, type SubtitleRoll } from '../src/presentation.ts'
-import { defaults, modelDownloadState, setSubtitleStyle } from '../src/desktop.ts'
+import { defaults, modelDownloadState, setSubtitleStyle } from '../src/state.ts'
 import { applyTrace, emptyTrace } from '../src/trace.ts'
 
 test('pipeline stations retain independent segment IDs and show the latest finished text during new work', () => {

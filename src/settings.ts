@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { copy, type CopyKey } from './copy'
 import { bindDashboard, dashboardMarkup } from './dashboard'
 import { defaults, modelDownloadState, modelGroups, setSubtitleStyle,
-  type ModelGroup, type ModelProgress, type ModelStatus, type Option, type Settings, type Status, type Timing, type Usage } from './desktop'
+  type ModelGroup, type ModelProgress, type ModelStatus, type Option, type Settings, type Status, type Timing, type Usage } from './state'
 import { formatSpeechLanguages, getLocale } from './presentation'
 import { applyTrace, emptyTrace, type PipelineConfig, type PipelineEvent } from './trace'
 
