@@ -65,8 +65,10 @@ mod tests {
             ("starting", true),
             ("running", true),
         ] {
-            let mut status = Status::default();
-            status.state = state;
+            let status = Status {
+                state,
+                ..Status::default()
+            };
             assert_eq!(tray_shows_stop(&status), expected, "state {state}");
         }
     }
