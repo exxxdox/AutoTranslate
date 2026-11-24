@@ -5,3 +5,15 @@ pnpm = "12.22.0"
 rust = "1.100.0"
 python = "3.12.13"
 uv = "0.13.9"
+
+[tasks.dev]
+description = "启动 Tauri 开发模式（Vite 热更新 + Rust 重编译）"
+run = "pnpm tauri dev"
+
+[tasks.build]
+description = "构建 sidecar 和 NSIS 安装包"
+# 安装包要求 binaries 下已有 sidecar，因此先跑 PyInstaller 脚本再交给 Tauri。
+run = [
+  "pwsh -NoProfile -File scripts/build-sidecar.ps1",
+  "pnpm tauri build --config src-tauri/tauri.bundle.json",
+]
