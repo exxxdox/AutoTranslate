@@ -1,19 +1,13 @@
 use crate::asr::Acceleration;
+use crate::worker;
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
-
-pub fn worker_command(path: &Path) -> Command {
-    let mut command = Command::new(path);
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW keeps the desktop UI limited to subtitles and settings.
-    command
-}
 
 #[derive(Deserialize)]
 struct Reply {
@@ -44,7 +38,7 @@ impl Translator {
         acceleration: Acceleration,
         stop: &AtomicBool,
     ) -> Result<Self, TranslationError> {
-        let mut child = worker_command(executable)
+        let mut child = worker::command(executable)
             .arg(model_dir.join("argos"))
             .args(["--acceleration", acceleration.id()])
             .stdin(Stdio::piped())

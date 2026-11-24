@@ -8,6 +8,7 @@ mod smart_turn;
 mod timing;
 mod translation;
 mod usage;
+mod worker;
 
 use asr::{Acceleration, AsrModel, Backend};
 use serde::{Deserialize, Serialize};
@@ -242,27 +243,6 @@ fn model_directory(state: State<'_, Application>) -> String {
     state.default_model_directory.to_string_lossy().into_owned()
 }
 
-fn worker_path() -> Result<PathBuf, &'static str> {
-    #[cfg(debug_assertions)]
-    {
-        let path = std::env::var_os("AUTO_TRANSLATE_ARGOS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("binaries/argos-worker-x86_64-pc-windows-msvc.exe")
-            });
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-    let path = std::env::current_exe()
-        .map_err(|_| "translator_unavailable")?
-        .with_file_name("argos-worker.exe");
-    path.is_file()
-        .then_some(path)
-        .ok_or("translator_unavailable")
-}
-
 #[tauri::command]
 async fn get_model_status(
     app: AppHandle,
@@ -270,7 +250,7 @@ async fn get_model_status(
 ) -> Result<Vec<ModelStatus>, &'static str> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Application>();
-        let output = translation::worker_command(&worker_path()?)
+        let output = worker::command(&worker::path()?)
             .arg("--model-status")
             .arg(&state.default_model_directory)
             .args(["--asr-model", asr_model.id()])
@@ -405,7 +385,7 @@ async fn prepare_models(app: AppHandle, group: String) -> Result<String, &'stati
             )
         };
         let result = (|| {
-            let mut child = translation::worker_command(&worker_path()?)
+            let mut child = worker::command(&worker::path()?)
                 .arg("--prepare-models")
                 .arg(&path)
                 .arg("--asr-model")
@@ -531,7 +511,7 @@ fn start_run(app: &AppHandle, state: &Application) -> Result<(), &'static str> {
         return Err("pipeline_busy");
     }
     let models = state.default_model_directory.clone();
-    let worker = worker_path()?;
+    let worker = worker::path()?;
     let device = control.settings.device_id.clone();
     let acceleration = control.settings.acceleration;
     let asr_model = control.settings.asr_model;

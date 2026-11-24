@@ -1,4 +1,4 @@
-use crate::translation::worker_command;
+use crate::worker;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::json;
@@ -36,7 +36,7 @@ impl SmartTurn {
         models: &Path,
         stop: &AtomicBool,
     ) -> Result<Self, &'static str> {
-        let mut child = worker_command(executable)
+        let mut child = worker::command(executable)
             .arg("--smart-turn")
             .arg(models)
             .stdin(Stdio::piped())
