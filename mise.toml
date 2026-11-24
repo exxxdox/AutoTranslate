@@ -1,0 +1,7 @@
+[tools]
+# 与 package.json engines、sidecar 的 Python 3.12 约束和当前开发机验证过的版本一致。
+node = "26.13.1"
+pnpm = "12.22.0"
+rust = "1.100.0"
+python = "3.12.13"
+uv = "0.13.9"
