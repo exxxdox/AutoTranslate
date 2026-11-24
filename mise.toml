@@ -9,14 +9,12 @@ uv = "0.13.9"
 # whisper-rs-sys 的构建脚本调用 cmake 编译 whisper.cpp，并用 ninja 作为生成器。
 cmake = "4.5.1"
 ninja = "1.13.2"
+# VAD 的 bindgen 构建需要 libclang.dll；conda 包提供，scripts/tauri.mjs 通过 PATH 定位它。
+"conda:libclang" = "latest"
 
 [env]
 # 与 target 下已有的 CMakeCache 生成器一致；换生成器会导致 CMake 拒绝复用缓存。
 CMAKE_GENERATOR = "Ninja"
-
-[tasks.llvm]
-description = "通过 scoop 安装 LLVM（whisper 构建所需的 libclang）"
-run = "scoop install llvm"
 
 [tasks.sidecar]
 description = "构建 PyInstaller sidecar 可执行文件"
