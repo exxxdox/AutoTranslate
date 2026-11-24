@@ -24,7 +24,7 @@ run = "pwsh -NoProfile -File scripts/build-sidecar.ps1"
 [tasks.dev]
 description = "启动 Tauri 开发模式（Vite 热更新 + Rust 重编译）"
 # debug 模式的 worker_path 只读取已存在的 sidecar exe，不会自动编译 Python。
-depends = ["sidecar"]
+# depends = ["sidecar"]
 run = "pnpm tauri dev"
 
 [tasks.build]
