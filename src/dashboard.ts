@@ -1,17 +1,67 @@
-import { copy, type CopyKey } from './copy'
+import { copy, type CopyKey } from './copy.ts'
 import type { Settings, Status, Timing, Usage } from './state'
 import type { PipelineConfig, PipelineEvent, Trace } from './trace'
 
-const stations = ['capture', 'vadStation', 'segmentStation', 'asrStation', 'translationStation', 'outputStation'] as const
+const stations = ['capture', 'vadStation', 'smartTurnLive', 'segmentStation', 'asrStation', 'translationStation', 'outputStation'] as const
 const timingFields = ['speechMs', 'segmentationMs', 'asrQueueMs', 'asrMs',
   'translationQueueMs', 'translationMs', 'dispatchMs', 'endToDispatchMs'] as const satisfies readonly (keyof Timing)[]
 const usageFields = ['cpu', 'memory', 'vram'] as const
-const rules = ['vadFrame', 'vadThresholds', 'vadGate', 'vadRms', 'vadWorker', 'preRollAndPad', 'silenceCut',
-  'minimumAndPreview', 'longAndMax', 'smartTurnGate', 'queueLimit'] as const
+const primaryRules = ['vadThresholds', 'silenceCut', 'smartTurnGate', 'minimumAndPreview'] as const
+const advancedRules = ['vadFrame', 'vadGate', 'vadRms', 'vadWorker', 'preRollAndPad', 'longAndMax', 'queueLimit'] as const
+const metrics = ['signalRms', 'vadGain', 'bufferedAudio', 'liveSilence'] as const
+const cutMetrics = ['bufferedAudio', 'cutSpeech', 'queueDepth'] as const
 const cuts = { preview: 'cutPreview', silence: 'cutSilence', longPause: 'cutLongPause', limit: 'cutLimit' } as const
 const routes = { passthrough: 'routeDirect', argos: 'routeArgos', hyMt: 'routeHyMt' } as const
+const routeNames = { passthrough: 'OpenCC', argos: 'Argos', hyMt: 'Hy-MT2' } as const
 const stageStates = { working: 'stepWorking', done: 'stepDone', empty: 'stepEmpty', error: 'stepError' } as const
 const presets = { low: 'asrModelLow', medium: 'asrModelMedium', high: 'asrModelHigh' } as const
+
+type Locale = keyof typeof copy
+type Station = typeof stations[number]
+type StationView = {
+  state: keyof typeof stageStates | 'idle' | 'held'
+  label: CopyKey
+  detail: string
+  note?: string
+}
+
+export function pipelineSteps(locale: Locale, running: boolean, trace: Trace, config: PipelineConfig | null): Record<Station, StationView> {
+  const t = copy[locale]
+  const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 })
+  const activeTrace: Trace = running ? trace : { session: trace.session }
+  const { audio, turn, segment, recognition, translation, dispatch } = activeTrace
+  const waiting = { state: 'idle', label: 'stepWaiting', detail: '—' } as const
+  const fragment = (step: { segment: number; phase: 'draft' | 'final' }) =>
+    `#${step.segment} ${t[step.phase === 'draft' ? 'draftPhase' : 'finalPhase']}`
+  const inference = (step: typeof recognition | typeof translation): StationView =>
+    step ? { state: step.state, label: stageStates[step.state], detail: fragment(step) } : waiting
+  const format = config ? `${number.format(config.sampleRate / 1000)} kHz · ${config.channels === 1 ? t.mono : config.channels}` : '—'
+  const cut = segment ? { state: 'done', label: cuts[segment.cut], detail: fragment(segment) } as const : waiting
+  return {
+    capture: running ? { state: 'done', label: 'stepMonitoring', detail: format } : { ...waiting, detail: format },
+    vadStation: audio ? {
+      state: audio.speech ? 'working' : 'idle', label: audio.speech ? 'stepSpeech' : 'stepQuiet',
+      detail: `${number.format(audio.probability * 100)}%`,
+    } : waiting,
+    smartTurnLive: turn ? {
+      state: turn.accepted ? 'done' : 'held', label: turn.accepted ? 'turnAccepted' : 'turnHeld',
+      detail: `#${turn.segment} · ${number.format(turn.probability * 100)}%`,
+    } : waiting,
+    // Buffering the next segment does not erase the most recent cut.
+    segmentStation: audio?.bufferedMs ? {
+      state: 'working', label: 'stepBuffering', detail: `${number.format(audio.bufferedMs)} ms`,
+      ...(segment && { note: `${t.lastCut} ${cut.detail}` }),
+    } : cut,
+    asrStation: inference(recognition),
+    translationStation: translation ? { ...inference(translation), note: routeNames[translation.route] } : waiting,
+    outputStation: dispatch ? { state: 'done', label: 'stepSent', detail: fragment(dispatch) } : waiting,
+  }
+}
+
+const ruleMarkup = (rules: readonly CopyKey[]) => `
+  <dl class="pipeline-rules grid grid-cols-2 gap-1.5 text-xs">
+    ${rules.map(key => `<div><dt class="muted" data-copy="${key}"></dt><dd id="rule-${key}" class="tabular-nums">—</dd></div>`).join('')}
+  </dl>`
 
 export const dashboardMarkup = `
   <main id="dashboard-page" class="dashboard grid gap-2.5 pt-2.5" aria-labelledby="dashboard-title" hidden>
@@ -35,7 +85,8 @@ export const dashboardMarkup = `
         ${stations.map(key => `<li class="pipeline-step" data-station="${key}">
           <h3 data-copy="${key}" class="font-semibold"></h3>
           <p class="station-state text-xs"></p>
-          <p class="station-value muted text-xs tabular-nums"></p>
+          <p class="station-value font-semibold tabular-nums"></p>
+          <p class="station-note muted text-xs" hidden></p>
         </li>`).join('')}
       </ol>
     </section>
@@ -48,15 +99,28 @@ export const dashboardMarkup = `
             <span id="vad-probability-value" class="tabular-nums">—</span>
           </div>
           <meter id="vad-probability" class="w-full" min="0" max="1" value="0"></meter>
-          <p id="vad-live" class="muted text-xs tabular-nums"></p>
+          <p id="vad-empty" class="muted text-xs" data-copy="noAudioSample"></p>
+          <dl id="vad-live" class="vad-metrics grid grid-cols-2 gap-1.5 text-xs sm:grid-cols-4" hidden>
+            ${metrics.map(key => `<div><dt class="muted" data-copy="${key}"></dt><dd id="vad-${key}" class="font-semibold tabular-nums"></dd></div>`).join('')}
+          </dl>
         </div>
-        <p id="cut-detail" class="cut-detail text-xs tabular-nums"></p>
-        <p class="muted text-xs" data-copy="cutRule"></p>
-        <dl class="pipeline-rules text-xs">
-          ${rules.map(key => `<div><dt class="muted" data-copy="${key}"></dt><dd id="rule-${key}" class="tabular-nums">—</dd></div>`).join('')}
-        </dl>
+        <h3 class="text-xs font-semibold" data-copy="pipelineParameters"></h3>
+        ${ruleMarkup(primaryRules)}
+        <details class="advanced-rules">
+          <summary class="text-xs" data-copy="advancedParameters"></summary>
+          ${ruleMarkup(advancedRules)}
+        </details>
       </section>
       <div class="dashboard-results grid content-start gap-2.5">
+        <section class="section cut-detail" aria-labelledby="cut-title">
+          <div class="flex flex-wrap items-baseline justify-between gap-x-2 text-xs">
+            <h2 id="cut-title" data-copy="lastCut"></h2>
+            <p id="cut-detail" class="tabular-nums"></p>
+          </div>
+          <dl id="cut-metrics" class="vad-metrics mt-1 grid grid-cols-3 gap-1.5 text-xs" hidden>
+            ${cutMetrics.map(key => `<div><dt class="muted" data-copy="${key}"></dt><dd id="cut-${key}" class="font-semibold tabular-nums"></dd></div>`).join('')}
+          </dl>
+        </section>
         ${(['recognition', 'translation'] as const).map(key => `<section class="section result-panel" aria-labelledby="result-${key}-title">
           <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
             <h2 id="result-${key}-title" data-copy="${key === 'recognition' ? 'sourceResult' : 'translationResult'}"></h2>
@@ -73,7 +137,7 @@ export const dashboardMarkup = `
       </div>
       <p id="timing-empty" class="muted text-xs leading-relaxed" data-copy="timingEmpty"></p>
       <dl id="timing" class="grid grid-cols-2 gap-1.5 text-xs sm:grid-cols-8" hidden>
-        ${timingFields.map(key => `<div>
+        ${timingFields.map(key => `<div${key === 'endToDispatchMs' ? ' class="timing-total"' : ''}>
           <dt class="muted" data-copy="${key}"></dt>
           <dd class="font-medium tabular-nums" data-timing="${key}"></dd>
         </div>`).join('')}
@@ -85,9 +149,14 @@ export function bindDashboard(root: HTMLElement) {
   const id = <T extends HTMLElement = HTMLElement>(value: string) => root.querySelector<T>(`#${value}`)!
   const byStation = stations.map(key => {
     const card = root.querySelector<HTMLElement>(`[data-station="${key}"]`)!
-    return { card, state: card.querySelector('.station-state')!, value: card.querySelector('.station-value')! }
+    return {
+      key, card, state: card.querySelector('.station-state')!, value: card.querySelector('.station-value')!,
+      note: card.querySelector<HTMLElement>('.station-note')!,
+    }
   })
-  const rulesValues = rules.map(key => id(`rule-${key}`))
+  const rulesValues = [...primaryRules, ...advancedRules].map(key => [key, id(`rule-${key}`)] as const)
+  const vadValues = metrics.map(key => id(`vad-${key}`))
+  const cutValues = cutMetrics.map(key => id(`cut-${key}`))
   const timingValues = timingFields.map(key => root.querySelector<HTMLElement>(`[data-timing="${key}"]`)!)
   const usageValues = usageFields.map(key => id(`usage-${key}`))
   const probability = id<HTMLMeterElement>('vad-probability')
@@ -97,7 +166,9 @@ export function bindDashboard(root: HTMLElement) {
   const traceStatus = id('trace-status')
   const toggle = id<HTMLButtonElement>('dashboard-toggle')
   const cutDetail = id('cut-detail')
+  const cutReadings = id('cut-metrics')
   const vadLive = id('vad-live')
+  const vadEmpty = id('vad-empty')
   const probabilityValue = id('vad-probability-value')
   const timingSegment = id('timing-segment')
   const timingGrid = id('timing')
@@ -105,7 +176,7 @@ export function bindDashboard(root: HTMLElement) {
   const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)')
 
   function render(
-    locale: keyof typeof copy, settings: Settings, status: Status, statusText: string,
+    locale: Locale, settings: Settings, status: Status, statusText: string,
     trace: Trace, config: PipelineConfig | null, timing: Timing | null, usage: Usage | null,
   ) {
     const t = (key: CopyKey) => copy[locale][key]
@@ -113,9 +184,10 @@ export function bindDashboard(root: HTMLElement) {
     const ms = (duration: number) => `${number.format(duration)} ms`
     const fragment = (step: { segment: number; phase: 'draft' | 'final' }) =>
       `${t('fragment')} #${step.segment} · ${t(step.phase === 'draft' ? 'draftPhase' : 'finalPhase')}`
-    const { audio, segment, turn, recognition, recognitionResult, translation, translationResult, dispatch } = trace
+    const { audio, recognitionResult, translationResult } = trace
     const live = status.state === 'running'
     const signal = live ? audio : undefined
+    const segment = live ? trace.segment : undefined
     traceStatus.textContent = statusText
     traceStatus.dataset.state = status.state
     const formatUsage = (value: number | null | undefined, unit: string) =>
@@ -123,48 +195,49 @@ export function bindDashboard(root: HTMLElement) {
     const usageText = [formatUsage(usage?.cpuPercent, '%'), formatUsage(usage?.memoryMb, ' MB'), formatUsage(usage?.vramMb, ' MB')]
     usageValues.forEach((node, index) => { node.textContent = usageText[index] })
 
-    const steps: [CopyKey, string, string][] = [
-      [signal ? 'stepReceiving' : 'stepWaiting', config ? `${number.format(config.sampleRate / 1000)} kHz · ${config.channels === 1 ? t('mono') : config.channels}` : '—', signal ? 'working' : 'idle'],
-      [signal ? (signal.speech ? 'stepSpeech' : 'stepQuiet') : 'stepWaiting', signal ? `${number.format(signal.probability * 100)}%` : '—', signal?.speech ? 'working' : 'idle'],
-      [signal?.bufferedMs ? 'stepBuffering' : segment ? cuts[segment.cut] : 'stepWaiting',
-        signal?.bufferedMs ? ms(signal.bufferedMs) : segment ? fragment(segment) : '—',
-        signal?.bufferedMs ? 'working' : segment ? 'done' : 'idle'],
-      [recognition ? stageStates[recognition.state] : 'stepWaiting', recognition ? fragment(recognition) : '—', recognition?.state ?? 'idle'],
-      [translation ? stageStates[translation.state] : 'stepWaiting', translation ? fragment(translation) : '—', translation?.state ?? 'idle'],
-      [dispatch ? 'stepSent' : 'stepWaiting', dispatch ? fragment(dispatch) : '—', dispatch ? 'done' : 'idle'],
-    ]
-    byStation.forEach(({ card, state, value }, index) => {
-      const [label, detail, phase] = steps[index]
-      card.dataset.stepState = live || phase !== 'working' ? phase : 'idle'
-      state.textContent = t(!live && phase === 'working' ? 'stepWaiting' : label)
-      value.textContent = detail
+    const steps = pipelineSteps(locale, live, trace, config)
+    byStation.forEach(({ key, card, state, value, note }) => {
+      const step = steps[key]
+      card.dataset.stepState = step.state
+      state.textContent = t(step.label)
+      value.textContent = step.detail
+      note.textContent = step.note ?? (key === 'smartTurnLive' ? t('atPause') : '')
+      note.hidden = !note.textContent
     })
     probability.value = signal?.probability ?? 0
     probabilityValue.textContent = signal ? `${number.format(signal.probability * 100)}%` : '—'
-    const turnState = turn
-      ? ` · ${t('smartTurnLive')} ${number.format(turn.probability * 100)}% ${t(turn.accepted ? 'turnAccepted' : 'turnHeld')}`
-      : ''
-    vadLive.textContent = signal
-      ? `RMS ${number.format(signal.rms)} · ${t('vadGain')} ×${number.format(signal.gain)} · ${t('bufferedAudio')} ${ms(signal.bufferedMs)} · ${t('liveSilence')} ${ms(signal.silenceMs)} / ${ms(signal.endSilenceMs)}${turnState}`
-      : t('noAudioSample') + turnState
-    cutDetail.textContent = segment
-      ? `${fragment(segment)} · ${t(cuts[segment.cut])} · ${t('bufferedAudio')} ${ms(segment.audioMs)} · ${t('speechMs')} ${ms(segment.speechMs)} · ${t('queueDepth')} ${segment.pending}`
-      : t('noCut')
+    vadLive.hidden = !signal
+    vadEmpty.hidden = !!signal
+    if (signal) {
+      const values = [
+        number.format(signal.rms), `×${number.format(signal.gain)}`, ms(signal.bufferedMs),
+        `${number.format(signal.silenceMs)} / ${ms(signal.endSilenceMs)}`,
+      ]
+      vadValues.forEach((node, index) => { node.textContent = values[index] })
+    }
+    cutDetail.textContent = segment ? `${fragment(segment)} · ${t(cuts[segment.cut])}` : t('noCut')
+    cutReadings.hidden = !segment
+    if (segment) {
+      const values = [ms(segment.audioMs), ms(segment.speechMs), number.format(segment.pending)]
+      cutValues.forEach((node, index) => { node.textContent = values[index] })
+    }
 
     if (config) {
       const frame = config.vadWindowSamples * config.vadWindowsPerFrame
-      const parameters = [
-        `${ms(frame / config.sampleRate * 1000)} · ${config.vadWindowsPerFrame} × ${config.vadWindowSamples}`,
-        `${number.format(config.startProbability)} / ${number.format(config.keepProbability)}`,
-        `${config.startFrames} / ${config.releaseFrames}`, number.format(config.silentRms),
-        `${config.vadContextFrames} / ${config.vadThreads}`, `${ms(config.preRollMs)} / ${ms(config.trailingPadMs)}`,
-        `${ms(config.endSilenceMs)}`,
-        `${ms(config.minSpeechMs)} / ${ms(config.previewIntervalMs)}`,
-        `${ms(config.longPhraseMs)} / ${ms(config.maxAudioMs)}`,
-        config.smartTurn ? `${ms(config.turnHoldMs)} / ${number.format(config.turnThreshold)}` : '—',
-        String(config.queueCapacity),
-      ]
-      rulesValues.forEach((node, index) => { node.textContent = parameters[index] })
+      const parameters = {
+        vadThresholds: `${number.format(config.startProbability * 100)}% / ${number.format(config.keepProbability * 100)}%`,
+        silenceCut: ms(config.endSilenceMs),
+        smartTurnGate: config.smartTurn ? `${ms(config.turnHoldMs)} / ${number.format(config.turnThreshold * 100)}%` : '—',
+        minimumAndPreview: `${ms(config.minSpeechMs)} / ${ms(config.previewIntervalMs)}`,
+        vadFrame: `${ms(frame / config.sampleRate * 1000)} · ${config.vadWindowsPerFrame} × ${config.vadWindowSamples}`,
+        vadGate: `${config.startFrames} / ${config.releaseFrames}`,
+        vadRms: number.format(config.silentRms),
+        vadWorker: `${config.vadContextFrames} / ${config.vadThreads}`,
+        preRollAndPad: `${ms(config.preRollMs)} / ${ms(config.trailingPadMs)}`,
+        longAndMax: `${ms(config.longPhraseMs)} / ${ms(config.maxAudioMs)}`,
+        queueLimit: number.format(config.queueCapacity),
+      }
+      rulesValues.forEach(([key, node]) => { node.textContent = parameters[key] })
     }
     results.forEach(({ key, text, meta, model }) => {
       const result = key === 'recognition' ? recognitionResult : translationResult
@@ -192,7 +265,11 @@ export function bindDashboard(root: HTMLElement) {
 
   function pulse(event: PipelineEvent) {
     if (event.kind === 'audio' || event.kind === 'reset' || root.hidden || reduceMotion.matches) return
-    const card = byStation[['segment', 'recognition', 'translation', 'dispatch'].indexOf(event.kind) + 2].card
+    const station: Record<typeof event.kind, Station> = {
+      turn: 'smartTurnLive', segment: 'segmentStation', recognition: 'asrStation',
+      translation: 'translationStation', dispatch: 'outputStation',
+    }
+    const card = byStation.find(({ key }) => key === station[event.kind])!.card
     if (card.getAnimations().some(animation => animation.id === 'pipeline-pulse')) return
     const animation = card.animate([{ boxShadow: '0 0 0 2px #bbc3ffbf' }, { boxShadow: '0 0 0 4px #bbc3ff00' }], 380)
     animation.id = 'pipeline-pulse'

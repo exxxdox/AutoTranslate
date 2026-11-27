@@ -3,6 +3,34 @@ import test from 'node:test'
 import { formatSpeechLanguages, getLocale, nextSubtitle, rollSubtitles, type Subtitle, type SubtitleRoll } from '../src/presentation.ts'
 import { defaults, modelDownloadState, setSubtitleStyle } from '../src/state.ts'
 import { applyTrace, emptyTrace } from '../src/trace.ts'
+import { pipelineSteps } from '../src/dashboard.ts'
+
+test('the dashboard preserves the latest cut and each worker’s current segment while new audio buffers', () => {
+  const steps = pipelineSteps('en', true, {
+    session: 2,
+    audio: { kind: 'audio', session: 2, speech: false, rms: 0, gain: 1, probability: 0, bufferedMs: 600, silenceMs: 200, endSilenceMs: 300 },
+    turn: { kind: 'turn', session: 2, segment: 9, probability: 0.18, accepted: false },
+    segment: { kind: 'segment', session: 2, segment: 8, phase: 'draft', audioMs: 900, speechMs: 700, cut: 'preview', pending: 2 },
+    recognition: { kind: 'recognition', session: 2, segment: 8, phase: 'draft', state: 'working' },
+    translation: { kind: 'translation', session: 2, segment: 7, phase: 'final', state: 'working', route: 'hyMt' },
+    dispatch: { kind: 'dispatch', session: 2, segment: 6, phase: 'final' },
+  }, null)
+  assert.deepEqual(steps.vadStation, { state: 'idle', label: 'stepQuiet', detail: '0%' })
+  assert.deepEqual(steps.smartTurnLive, { state: 'held', label: 'turnHeld', detail: '#9 · 18%' })
+  assert.deepEqual(steps.segmentStation, { state: 'working', label: 'stepBuffering', detail: '600 ms', note: 'Latest cut #8 Draft' })
+  assert.equal(steps.asrStation.detail, '#8 Draft')
+  assert.equal(steps.translationStation.detail, '#7 Final')
+  assert.equal(steps.translationStation.note, 'Hy-MT2')
+  assert.equal(steps.outputStation.detail, '#6 Final')
+})
+
+test('stopped dashboards clear live readings and work in progress', () => {
+  const steps = pipelineSteps('zh-CN', false, applyTrace(emptyTrace, {
+    session: 1, kind: 'recognition', segment: 3, phase: 'draft', state: 'working',
+  }), null)
+  assert.deepEqual(steps.asrStation, { state: 'idle', label: 'stepWaiting', detail: '—' })
+  assert.equal(steps.smartTurnLive.label, 'stepWaiting')
+})
 
 test('pipeline stations retain independent segment IDs and show the latest finished text during new work', () => {
   let trace = applyTrace(emptyTrace, {
