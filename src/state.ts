@@ -25,6 +25,19 @@ export function modelDownloadState(model: ModelStatus | undefined, downloading: 
   return model.installed > 0 ? 'modelPartial' : 'modelNotInstalled'
 }
 
+export function gpuDraftInstallNotice(
+  acceleration: Settings['acceleration'],
+  hyMt: ModelStatus | undefined,
+  vulkan: ModelStatus | undefined,
+) {
+  if (acceleration !== 'gpu' || !hyMt || !vulkan) return null
+  if (!hyMt.ready && !vulkan.ready) return 'gpuDraftNeedsBoth'
+  if (!hyMt.ready) return 'gpuDraftNeedsModel'
+  if (!vulkan.ready) return 'gpuDraftNeedsRuntime'
+  // Download status only confirms local files; hardware support is verified at runtime.
+  return 'gpuDraftFilesReady'
+}
+
 export type Usage = { memoryMb: number; vramMb: number | null; cpuPercent: number | null }
 
 export type Status = {

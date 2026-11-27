@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { formatSpeechLanguages, getLocale, nextSubtitle, rollSubtitles, type Subtitle, type SubtitleRoll } from '../src/presentation.ts'
-import { defaults, modelDownloadState, setSubtitleStyle } from '../src/state.ts'
+import { defaults, gpuDraftInstallNotice, modelDownloadState, setSubtitleStyle } from '../src/state.ts'
 import { applyTrace, emptyTrace } from '../src/trace.ts'
 import { pipelineSteps } from '../src/dashboard.ts'
 
@@ -20,7 +20,7 @@ test('the dashboard preserves the latest cut and each worker’s current segment
   assert.deepEqual(steps.segmentStation, { state: 'working', label: 'stepBuffering', detail: '600 ms', note: 'Latest cut #8 Draft' })
   assert.equal(steps.asrStation.detail, '#8 Draft')
   assert.equal(steps.translationStation.detail, '#7 Final')
-  assert.equal(steps.translationStation.note, 'Hy-MT2')
+  assert.equal(steps.translationStation.note, 'Hy-MT2 · CPU')
   assert.equal(steps.outputStation.detail, '#6 Final')
 })
 
@@ -61,6 +61,38 @@ test('each model row reports its own install, partial download or failure state'
   assert.equal(modelDownloadState({ ready: true, installed: 2, total: 2 }, false, false), 'modelInstalled')
   assert.equal(modelDownloadState(undefined, true, false), 'downloading')
   assert.equal(modelDownloadState(undefined, false, true), 'model_setup_failed')
+})
+
+test('GPU draft installation status tracks both the shared model and Vulkan runtime', () => {
+  const ready = { ready: true, installed: 1, total: 1 }
+  const missing = { ready: false, installed: 0, total: 1 }
+  assert.equal(gpuDraftInstallNotice('auto', missing, missing), null)
+  assert.equal(gpuDraftInstallNotice('cpu', ready, ready), null)
+  assert.equal(gpuDraftInstallNotice('gpu', undefined, ready), null)
+  assert.equal(gpuDraftInstallNotice('gpu', missing, ready), 'gpuDraftNeedsModel')
+  assert.equal(gpuDraftInstallNotice('gpu', ready, missing), 'gpuDraftNeedsRuntime')
+  assert.equal(gpuDraftInstallNotice('gpu', missing, missing), 'gpuDraftNeedsBoth')
+  assert.equal(gpuDraftInstallNotice('gpu', ready, ready), 'gpuDraftFilesReady')
+})
+
+test('translation station reports the actual draft route and cancellation preserves the last translation', () => {
+  const last = {
+    session: 2, kind: 'translation', segment: 6, phase: 'draft', state: 'done', route: 'argos', text: '上一条',
+  } as const
+  const previous = applyTrace(emptyTrace, last)
+  const next = {
+    session: 2, kind: 'translation', segment: 7, phase: 'draft', state: 'working', route: 'hyMtVulkan',
+  } as const
+
+  const gpu = applyTrace(previous, next)
+  assert.equal(pipelineSteps('en', true, gpu, null).translationStation.note, 'Hy-MT2 · Vulkan')
+  const fallback = applyTrace(gpu, { ...next, route: 'argos' })
+  assert.equal(pipelineSteps('en', true, fallback, null).translationStation.note, 'Argos · CPU')
+  const cancelled = applyTrace(gpu, { ...next, state: 'cancelled' })
+  assert.deepEqual(pipelineSteps('en', true, cancelled, null).translationStation, {
+    state: 'cancelled', label: 'stepCancelled', detail: '#7 Draft', note: 'Hy-MT2 · Vulkan',
+  })
+  assert.equal(cancelled.translationResult, last)
 })
 
 const final = { session: 2, segment: 5, stage: 'final', text: '我不会去。' } satisfies Subtitle

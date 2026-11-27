@@ -25,7 +25,7 @@ export type PipelineConfig = {
 
 type Segment = { segment: number; phase: 'draft' | 'final' }
 type Inference = Segment & {
-  state: 'working' | 'done' | 'empty' | 'error'
+  state: 'working' | 'done' | 'empty' | 'error' | 'cancelled'
   elapsedMs?: number | null
   language?: string | null
   text?: string | null
@@ -37,7 +37,7 @@ export type PipelineEvent = { session: number } & (
   | ({ kind: 'segment'; audioMs: number; speechMs: number; cut: 'preview' | 'silence' | 'longPause' | 'limit'; pending: number } & Segment)
   | { kind: 'turn'; segment: number; probability: number; accepted: boolean }
   | ({ kind: 'recognition' } & Inference)
-  | ({ kind: 'translation'; route: 'passthrough' | 'argos' | 'hyMt' } & Inference)
+  | ({ kind: 'translation'; route: 'passthrough' | 'argos' | 'hyMt' | 'hyMtVulkan' } & Inference)
   | ({ kind: 'dispatch' } & Segment)
 )
 
@@ -66,7 +66,11 @@ export function applyTrace(previous: Trace, event: PipelineEvent): Trace {
     case 'recognition':
       return { ...current, recognition: event, recognitionResult: event.state === 'working' ? current.recognitionResult : event }
     case 'translation':
-      return { ...current, translation: event, translationResult: event.state === 'working' ? current.translationResult : event }
+      // A preempted draft never produced replacement text.
+      return {
+        ...current, translation: event,
+        translationResult: event.state === 'working' || event.state === 'cancelled' ? current.translationResult : event,
+      }
     default: return { ...current, [event.kind]: event }
   }
 }

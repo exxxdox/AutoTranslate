@@ -1,11 +1,12 @@
 use crate::asr::{Acceleration, Asr, AsrModel, Backend, Recognition};
 use crate::audio::CaptureEvent;
 use crate::core::{self, AudioJob, Gate, Queue, Segmenter, SpeechGate, samples_to_ms};
+use crate::draft::DraftPrefix;
 use crate::japanese::JapaneseContinuation;
 use crate::job::{Job, Text};
 use crate::smart_turn::SmartTurn;
 use crate::timing::SegmentClock;
-use crate::translation::{TranslationError, Translator};
+use crate::translation::{TranslationError, TranslationRoute, Translator};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::Mutex;
@@ -28,6 +29,7 @@ const IDLE_REPORT_LIMIT: Duration = Duration::from_nanos(
 const VAD_CONTEXT_FRAMES: usize = 4;
 const VAD_THREADS: i32 = 1;
 const QUEUE_CAPACITY: usize = 16;
+const VULKAN_DRAFT_INTERVAL: Duration = Duration::from_secs(1);
 // Smart Turn can block the audio loop for a few frames; keep enough capture packets buffered.
 const PACKET_CAPACITY: usize = 64;
 const TURN_THRESHOLD: f32 = 0.5;
@@ -147,7 +149,7 @@ pub enum TraceData {
         elapsed_ms: Option<u64>,
         language: String,
         text: Option<String>,
-        route: &'static str,
+        route: TranslationRoute,
     },
     Dispatch {
         segment: u64,
@@ -649,6 +651,25 @@ fn phase(finalized: bool) -> &'static str {
     if finalized { "final" } else { "draft" }
 }
 
+fn next_translation(
+    jobs: &mut Queue<Job<Text>>,
+    last_vulkan_draft: Option<(u64, Instant)>,
+    now: Instant,
+) -> Option<Job<Text>> {
+    let next = jobs.front()?;
+    // Finals and OpenCC bypass the Vulkan draft rate limit.
+    if next.clock.is_none()
+        && !matches!(next.data.language.as_str(), "zh" | "yue")
+        && last_vulkan_draft.is_some_and(|(session, started)| {
+            next.session == session
+                && now.saturating_duration_since(started) < VULKAN_DRAFT_INTERVAL
+        })
+    {
+        return None;
+    }
+    jobs.pop()
+}
+
 fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) -> usize {
     let mut queue = queue.lock().unwrap();
     let now = Instant::now();
@@ -723,6 +744,7 @@ fn recognize(
     let mut revision = 0;
     let mut last_detection = None::<(u64, String)>;
     let mut last_draft = None::<(u64, u64, Text)>;
+    let mut draft_prefix = DraftPrefix::default();
     let mut continuation = JapaneseContinuation::default();
     while !stop.load(Relaxed) {
         let mut send_text = |mut job: Job<Text>| {
@@ -762,6 +784,9 @@ fn recognize(
                 return;
             }
             let Some(language) = result.language else {
+                if settled {
+                    draft_prefix.clear();
+                }
                 return;
             };
             if !last_detection
@@ -775,6 +800,7 @@ fn recognize(
                 });
             }
             if !SUPPORTED_LANGUAGES.contains(&language.as_str()) {
+                draft_prefix.clear();
                 if settled {
                     let _ = output.send(Output::Warning("unsupported_language"));
                 }
@@ -782,16 +808,33 @@ fn recognize(
             }
             let value = result.text.trim();
             if value.is_empty() {
+                draft_prefix.clear();
                 return;
             }
             let finalized = settled && is_final;
+            let direct = matches!(language.as_str(), "zh" | "yue");
+            // Confirm foreign draft input before it reaches either translation engine.
+            // The complete final and Chinese/Cantonese script conversion keep their original input.
+            let value = if finalized || direct {
+                draft_prefix.clear();
+                value
+            } else {
+                let Some(prefix) =
+                    draft_prefix.observe(job.session, job.segment, &language, value, settled)
+                else {
+                    return;
+                };
+                prefix
+            };
             if let Some((generation, segment, previous)) = &last_draft
                 && *generation == job.session
                 && *segment == job.segment
             {
                 // A longer audio window starts decoding from the beginning. Keep the
                 // old line until the new hypothesis catches up or the window finishes.
-                if (!settled && value.chars().count() < previous.value.chars().count())
+                if (!finalized
+                    && (!settled || !direct)
+                    && value.chars().count() < previous.value.chars().count())
                     || (!finalized && language == previous.language && value == previous.value)
                 {
                     return;
@@ -898,8 +941,9 @@ fn translate(
     output: mpsc::Sender<Output>,
 ) {
     let mut restarted = false;
+    let mut last_vulkan_draft = None;
     while !stop.load(Relaxed) {
-        let job = jobs.lock().unwrap().pop();
+        let job = next_translation(&mut jobs.lock().unwrap(), last_vulkan_draft, Instant::now());
         let Some(mut job) = job else {
             thread::sleep(TICK);
             continue;
@@ -909,12 +953,7 @@ fn translate(
         }
         let translation_start = Instant::now();
         let finalized = job.clock.is_some();
-        let route = match (job.data.language.as_str(), finalized) {
-            ("zh" | "yue", _) => "passthrough",
-            (_, true) => "hyMt",
-            _ => "argos",
-        };
-        let report = |state, elapsed_ms, text| {
+        let report = |route, state, elapsed_ms, text| {
             let _ = output.send(Output::Trace(Trace {
                 session: job.session,
                 data: TraceData::Translation {
@@ -928,16 +967,55 @@ fn translate(
                 },
             }));
         };
-        report("working", None, None);
-        let translated = translator.translate(&job.data.language, &job.data.value, finalized, stop);
-        if job.session == session.load(Relaxed) && !stop.load(Relaxed) {
+        let mut route = None;
+        let should_cancel = || {
+            !job.live(session)
+                || jobs.lock().unwrap().front().is_some_and(|pending| {
+                    pending.session == job.session && pending.clock.is_some()
+                })
+        };
+        let translated = translator.translate(
+            &job.data.language,
+            &job.data.value,
+            finalized,
+            stop,
+            should_cancel,
+            |actual, ready| {
+                if !finalized && ready {
+                    match actual {
+                        TranslationRoute::HyMtVulkan => {
+                            last_vulkan_draft = Some((job.session, Instant::now()));
+                        }
+                        TranslationRoute::Argos => last_vulkan_draft = None,
+                        _ => {}
+                    }
+                }
+                if route.replace(actual) != Some(actual) {
+                    report(actual, "working", None, None);
+                }
+            },
+        );
+        if stop.load(Relaxed) {
+            break;
+        }
+        if let Some(route) = route
+            && job.session == session.load(Relaxed)
+        {
             let elapsed = Some(translation_start.elapsed().as_millis() as u64);
             match &translated {
                 Ok(text) => {
                     let text = trace_text(text);
-                    report(if text.is_some() { "done" } else { "empty" }, elapsed, text);
+                    report(
+                        route,
+                        if text.is_some() { "done" } else { "empty" },
+                        elapsed,
+                        text,
+                    );
                 }
-                Err(_) => report("error", elapsed, None),
+                Err(TranslationError::Cancelled | TranslationError::CancelTimeout) => {
+                    report(route, "cancelled", elapsed, None);
+                }
+                Err(_) => report(route, "error", elapsed, None),
             }
         }
         if let Some(clock) = &mut job.clock {
@@ -950,12 +1028,19 @@ fn translate(
                 restarted = false;
             }
             Ok(_) => {}
-            Err(TranslationError::Worker) if !restarted && !stop.load(Relaxed) => {
-                let _ = output.send(Output::Restart);
+            Err(TranslationError::Cancelled) => {}
+            Err(error @ (TranslationError::Worker | TranslationError::CancelTimeout))
+                if !restarted =>
+            {
+                // Keep queued finals when recycling a worker that did not acknowledge draft cancellation.
+                if matches!(error, TranslationError::Worker) {
+                    let _ = output.send(Output::Restart);
+                }
                 drop(translator);
                 match Translator::start(worker, model_dir, acceleration, stop) {
                     Ok(replacement) => {
                         translator = replacement;
+                        last_vulkan_draft = None;
                         restarted = true;
                     }
                     Err(error) => {
@@ -964,7 +1049,7 @@ fn translate(
                     }
                 }
             }
-            Err(TranslationError::Worker) => {
+            Err(TranslationError::Worker | TranslationError::CancelTimeout) => {
                 let _ = output.send(Output::Failed("translator_unavailable"));
                 break;
             }
@@ -977,7 +1062,9 @@ fn translate(
 
 fn translation_status(error: TranslationError) -> &'static str {
     match error {
-        TranslationError::Worker => "translator_unavailable",
+        TranslationError::Worker
+        | TranslationError::Cancelled
+        | TranslationError::CancelTimeout => "translator_unavailable",
         TranslationError::Unsupported => "unsupported_language",
         TranslationError::Models => "model_missing",
         TranslationError::Request => "translation_failed",
@@ -987,6 +1074,40 @@ fn translation_status(error: TranslationError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_final_bypasses_the_vulkan_draft_interval() {
+        let now = Instant::now();
+        let jobs = Mutex::new(Queue::new(4));
+        let text_job = |segment, clock| Job {
+            session: 1,
+            segment,
+            revision: 0,
+            draft_deadline: None,
+            clock,
+            data: Text {
+                language: "en".into(),
+                value: "Subtitle".into(),
+            },
+        };
+        enqueue(&jobs, text_job(2, None));
+        let limiter = Some((1, now));
+        assert!(next_translation(&mut jobs.lock().unwrap(), limiter, now).is_none());
+        enqueue(
+            &jobs,
+            text_job(1, Some(SegmentClock::new(1, 1, 200, now, now))),
+        );
+        let next = next_translation(&mut jobs.lock().unwrap(), limiter, now).unwrap();
+        assert!(next.clock.is_some());
+        assert_eq!(next.segment, 1);
+        let next = next_translation(
+            &mut jobs.lock().unwrap(),
+            limiter,
+            now + VULKAN_DRAFT_INTERVAL,
+        )
+        .unwrap();
+        assert_eq!(next.segment, 2);
+    }
 
     #[test]
     fn vad_quiet_frames_skip_inference_but_remain_in_the_next_input() {
@@ -1175,11 +1296,23 @@ mod tests {
             .unwrap_or_default();
         let (acceleration, expected_backend, expected_warning) =
             match std::env::var("AUTOTRANSLATE_SMOKE_ACCELERATION").as_deref() {
+                Ok("gpu-drafts") => (Acceleration::Gpu, Backend::Gpu, None),
                 Ok("gpu") => (Acceleration::Auto, Backend::Gpu, None),
                 // Launch this case with the Vulkan driver hidden from the test process.
                 Ok("fallback") => (Acceleration::Gpu, Backend::Cpu, Some("gpu_fallback")),
                 _ => (Acceleration::Cpu, Backend::Cpu, None),
             };
+        let expected_draft_route = if matches!(expected_language.as_str(), "zh" | "yue") {
+            TranslationRoute::Passthrough
+        } else if expected_backend == Backend::Gpu && acceleration == Acceleration::Gpu {
+            TranslationRoute::HyMtVulkan
+        } else {
+            TranslationRoute::Argos
+        };
+        let expected_final_route = match expected_draft_route {
+            TranslationRoute::Argos => TranslationRoute::HyMt,
+            route => route,
+        };
         let stop = AtomicBool::new(false);
         let session = AtomicU64::new(1);
         let (sender, receiver) = mpsc::channel();
@@ -1217,6 +1350,8 @@ mod tests {
                 let mut chinese = false;
                 let mut detected = false;
                 let mut streamed = false;
+                let mut routed = false;
+                let mut final_routed = false;
                 while let Ok(event) =
                     receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 {
@@ -1228,6 +1363,30 @@ mod tests {
                         }
                         Event::Subtitle(subtitle, None) if subtitle.stage == "draft" => {
                             streamed |= !subtitle.text.trim().is_empty();
+                        }
+                        Event::Trace(Trace {
+                            data:
+                                TraceData::Translation {
+                                    phase: "draft",
+                                    state: "done",
+                                    route,
+                                    ..
+                                },
+                            ..
+                        }) if route == expected_draft_route => {
+                            routed = true;
+                        }
+                        Event::Trace(Trace {
+                            data:
+                                TraceData::Translation {
+                                    phase: "final",
+                                    state: "done",
+                                    route,
+                                    ..
+                                },
+                            ..
+                        }) if route == expected_final_route => {
+                            final_routed = true;
                         }
                         Event::Subtitle(subtitle, clock) if subtitle.stage == "final" => {
                             let timing = clock
@@ -1267,10 +1426,10 @@ mod tests {
                     }
                 }
                 played.join().unwrap()?;
-                (chinese && detected && streamed)
+                (chinese && detected && streamed && routed && final_routed)
                     .then_some(())
                     .ok_or_else(|| {
-                        "Expected the source language plus draft and final Chinese subtitles".into()
+                        "Expected source language and draft and final subtitles on the selected routes".into()
                     })
             })();
             stop.store(true, Relaxed);

@@ -2,9 +2,11 @@
 
 开发机用 `uv` 和 Windows x64 Python 3.12 构建。运行 `pwsh -NoProfile -File scripts/build-sidecar.ps1` 生成 `src-tauri/binaries/argos-worker-x86_64-pc-windows-msvc.exe`。安装包通过 Tauri 的外部二进制配置携带该进程，用户可以使用随包的 Python 运行时。开发机已有全部缓存时，构建可带 `-Offline`。
 
-翻译进程接收应用模型根目录下的 `argos` 子目录作为第一个参数，标准输入输出使用 UTF-8 JSON Lines。输入包含 `id`、`language`、`text` 和可选布尔值 `final`，输出包含相同的 `id` 及 `text` 或 `error`。中文和粤语直接进行繁简转换。其余 12 种外语在 `final: true` 时由 Hy-MT2 直译为简体中文，草稿由 Argos 翻译。首条外语定稿会加载经过 SHA-256 校验的混元权重并启动本地推理进程。自动和 CPU 模式使用 CPU，GPU 模式优先用 Vulkan，启动失败时尝试 CPU。
+翻译进程接收应用模型根目录下的 `argos` 子目录作为第一个参数，标准输入输出使用 UTF-8 JSON Lines。翻译请求包含 `id`、`language`、`text` 和可选布尔值 `final`。工作进度携带实际路由 `passthrough`、`argos`、`hyMtVulkan` 或 `hyMt`。Vulkan 初始化期间进度带有 `ready: false`。终止响应包含相同的 `id` 及 `text`、`error` 或 `cancelled`。
 
-发送 `id` 为 `0` 且语言和文本为空的请求，会校验 Argos 英中枢纽路线。其他必要资源在使用时校验，模型缺失或权重未经校验时返回 `missing_models`。字幕支持 `zh`、`yue`、`en`、`ar`、`de`、`fr`、`es`、`pt`、`it`、`ko`、`ru`、`th`、`vi` 和 `ja`。其他语种返回 `unsupported_language`。Python 日志写到标准错误。
+中文和粤语直接进行繁简转换。显式 GPU 模式的外语草稿优先用 Hy-MT2 Vulkan，失败时用 Argos。自动和 CPU 模式的草稿均用 Argos。外语定稿用 Hy-MT2，GPU 模式优先用 Vulkan，后备为 CPU。首次使用 Hy-MT2 时校验共享权重并启动本地推理进程。定稿排队时，Rust 可发送 `{"cancel": id}` 提前结束指定 Vulkan 草稿。进程确认 llama.cpp 槽位空闲后回复取消。若槽位未及时释放，先终止 Vulkan 进程，本次会话的后续请求走 CPU。
+
+发送 `id` 为 `0` 且语言和文本为空的请求，可检查工作进程是否就绪。自动和 CPU 模式会检查 Argos 英中枢纽路线。GPU 模式在实际需要 Argos 兜底时检查相关语言包。其他资源也在使用时校验。字幕支持 `zh`、`yue`、`en`、`ar`、`de`、`fr`、`es`、`pt`、`it`、`ko`、`ru`、`th`、`vi` 和 `ja`。其他语种返回 `unsupported_language`。Python 日志写到标准错误。
 
 同一个可执行文件支持 `--prepare-models <模型根目录>`，`--asr-model` 可选 `low`、`medium` 或 `high`，默认低档。联网模式按 [模型清单](model-sources.json) 获取对应的 Qwen3-ASR 权重、音频投影器和缺少的共享文件，其中 Hy-MT2 权重由所有档位共用。传入 `--from-directory <模型文件目录>` 可离线导入。两种方式都校验 SHA-256，保留此前下载的档位。
 

@@ -3,10 +3,12 @@ import contextlib
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from http.client import HTTPException
+from queue import Queue
 
-from hy_mt import start_translation, translate_direct
+from hy_mt import DraftCancellation, TranslationCancelled, start_translation, translate_direct, translate_draft, wait_for_idle
 from models import MODEL_GROUPS, install_models, model_status
 
 
@@ -38,12 +40,50 @@ def check_ready(routes):
 
 
 def serve(incoming, outgoing, translate, check_ready=lambda: None):
-    for line in incoming:
-        request_id = None
+    requests = Queue()
+    pending = {}
+    pending_lock = threading.Lock()
+
+    def receive():
+        # A blocked inference must still receive cancellation over the same private pipe.
         try:
-            request = json.loads(line)
-            if isinstance(request, dict) and type(request.get('id')) is int:
-                request_id = request['id']
+            for line in incoming:
+                try:
+                    request = json.loads(line)
+                except ValueError:
+                    request = None
+                if isinstance(request, dict) and set(request) == {'cancel'}:
+                    cancel_id = request['cancel']
+                    if type(cancel_id) is int:
+                        with pending_lock:
+                            if cancel_id in pending:
+                                pending[cancel_id].cancel()
+                    continue
+                request_id = request.get('id') if isinstance(request, dict) else None
+                request_id = request_id if type(request_id) is int else None
+                cancellation = DraftCancellation()
+                if request_id is not None:
+                    with pending_lock:
+                        pending[request_id] = cancellation
+                requests.put((request_id, request, cancellation))
+        finally:
+            requests.put(None)
+
+    def reply(request_id, **fields):
+        outgoing.write(json.dumps({'id': request_id, **fields}, ensure_ascii=False) + '\n')
+        outgoing.flush()
+
+    threading.Thread(target=receive, daemon=True).start()
+    while (item := requests.get()) is not None:
+        request_id, request, cancellation = item
+
+        def progress(route, *, ready=True):
+            if ready:
+                reply(request_id, state='working', route=route)
+            else:
+                reply(request_id, state='working', route=route, ready=False)
+
+        try:
             if request_id is None or request_id < 0:
                 raise ValueError
             language = request.get('language')
@@ -56,19 +96,90 @@ def serve(incoming, outgoing, translate, check_ready=lambda: None):
             result = {'error': 'invalid_request'}
         else:
             try:
+                cancellation.check()
                 if request_id == 0 and language == text == '':
                     check_ready()
                     result = {'text': ''}
                 else:
-                    result = {'text': translate(language, text, final)}
+                    result = {'text': translate(language, text, final, progress, cancellation)}
+            except TranslationCancelled:
+                result = {'cancelled': True}
             except LookupError as error:
                 code = error.args[0] if error.args else None
                 result = {'error': code if code in ('missing_models', 'unsupported_language') else 'translation_failed'}
             except Exception:
                 # Inference exceptions can contain the private text. Keep the response generic.
                 result = {'error': 'translation_failed'}
-        outgoing.write(json.dumps({'id': request_id, **result}, ensure_ascii=False) + '\n')
-        outgoing.flush()
+        with pending_lock:
+            pending.pop(request_id, None)
+            if cancellation.wait(0):
+                result = {'cancelled': True}
+        reply(request_id, **result)
+
+
+def make_translator(model_root, acceleration, translate_route, simplify, scope):
+    server = None
+    backend = None
+    gpu_available = acceleration == 'gpu'
+
+    def open_server(preference):
+        nonlocal server, backend
+        if backend != preference:
+            scope.close()
+            server = scope.enter_context(start_translation(model_root, preference, gpu_only=preference == 'gpu'))
+            backend = preference
+        return server
+
+    def retire_gpu():
+        nonlocal server, backend, gpu_available
+        server = backend = None
+        gpu_available = False
+        scope.close()
+
+    def translate(language, text, final, progress, cancellation):
+        nonlocal server, backend
+        if language not in SUPPORTED_LANGUAGES:
+            raise LookupError('unsupported_language')
+        if language in ('zh', 'yue'):
+            progress('passthrough')
+            return simplify(text)
+        if gpu_available:
+            if backend != 'gpu':
+                progress('hyMtVulkan', ready=False)
+            running_draft = False
+            try:
+                vulkan = open_server('gpu')
+                cancellation.check()
+                progress('hyMtVulkan')
+                running_draft = not final
+                value = translate_direct(vulkan, text) if final else translate_draft(vulkan, text, cancellation)
+                return simplify(value)
+            except TranslationCancelled:
+                # A lost client is not enough: a stalled Vulkan call can still own the only slot.
+                if running_draft and not wait_for_idle(vulkan):
+                    retire_gpu()
+                raise
+            except (LookupError, OSError, HTTPException):
+                retire_gpu()
+                cancellation.check()
+            except ValueError:
+                # A malformed draft can use Argos while the healthy Vulkan server stays warm.
+                if final:
+                    raise
+        cancellation.check()
+        if final:
+            progress('hyMt')
+            cpu = open_server('cpu')
+            try:
+                return simplify(translate_direct(cpu, text))
+            except (OSError, HTTPException):
+                server = backend = None
+                scope.close()
+                raise
+        progress('argos')
+        return translate_subtitle(language, text, translate_route, simplify)
+
+    return translate
 
 
 def main(packages_dir, acceleration):
@@ -108,24 +219,9 @@ def main(packages_dir, acceleration):
                 raise LookupError('missing_models')
             return translate(text, source, target)
 
-        server = None
-
-        def translate_final(text):
-            nonlocal server
-            if server is None:
-                server = scope.enter_context(start_translation(packages_dir.parent, acceleration))
-            try:
-                return translate_direct(server, text)
-            except (OSError, HTTPException):
-                # Allow the next final to restart a disconnected local server.
-                scope.close()
-                server = None
-                raise
-
         serve(sys.stdin, outgoing,
-              lambda language, text, final: translate_subtitle(
-                  language, text, translate_route, simplify, direct=translate_final if final else None),
-              lambda: check_ready(routes))
+              make_translator(packages_dir.parent, acceleration, translate_route, simplify, scope),
+              lambda: check_ready(routes) if acceleration != 'gpu' else None)
 
 
 if __name__ == '__main__':

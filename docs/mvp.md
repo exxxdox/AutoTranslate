@@ -10,7 +10,7 @@ pwsh -NoProfile -File scripts/build-sidecar.ps1
 pnpm tauri build --config src-tauri/tauri.bundle.json
 ```
 
-NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri 配置会将 Python 工作进程加入同一个 Windows x64 安装包，负责 Argos 草稿翻译，并管理 Qwen3-ASR 和 Hy-MT2。
+NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri 配置会将 Python 工作进程加入同一个 Windows x64 安装包，负责 Argos CPU 翻译并管理 Qwen3-ASR 和 Hy-MT2。
 
 ## 本地调试
 
@@ -20,7 +20,7 @@ NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri �
 
 ## 推理加速
 
-默认的 `pnpm tauri dev` 和安装包共用 llama.cpp 的 CPU/Vulkan 运行时。自动模式优先用 Vulkan 转写，Hy-MT2 定稿翻译使用 CPU。显式选择 GPU 时，转写和 Hy-MT2 都尝试使用 Vulkan。VAD 和 Argos 草稿使用 CPU。运行状态显示实际的转写后端。预编译运行时无需 Vulkan SDK。
+默认的 `pnpm tauri dev` 和安装包共用 llama.cpp 的 CPU/Vulkan 运行时。自动模式优先用 Vulkan 转写，草稿用 Argos CPU，定稿用 Hy-MT2 CPU。显式选择 GPU 时，转写与 Hy-MT2 草稿、定稿都优先尝试 Vulkan。草稿的后备是 Argos CPU，定稿的后备是 Hy-MT2 CPU。运行状态显示转写后端，链路看板显示实际翻译路线。预编译运行时无需 Vulkan SDK。
 
 ## 准备模型
 
@@ -32,7 +32,7 @@ NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri �
 | 中 | Qwen3-ASR 0.6B BF16 | 约 1.89 GB |
 | 高 | Qwen3-ASR 1.7B Q8 | 约 2.52 GB |
 
-「本地模型」分别提供 Silero VAD、所选档位的 Qwen3-ASR 权重和音频投影器、CPU 运行时、可选的 Vulkan 运行时、Argos 实时翻译语言包和 Hy-MT2 定稿翻译模型的下载入口。每项独立显示安装状态、当前文件和下载进度，失败后可在该项重试。外语定稿使用 Hy-MT2 直接译成简体中文，约 1.13 GB 的权重由所有档位共用，首次外语定稿时加载。备齐 CPU 运行时即可使用 CPU 推理。已下载的其他识别档位可离线切换。模型写入 `~/.config/auto-translate`，在 Windows 上即 `%USERPROFILE%\.config\auto-translate`。
+「本地模型」分别提供 Silero VAD、所选档位的 Qwen3-ASR 权重和音频投影器、CPU 与 Vulkan 运行时、Argos CPU 语言包和 Hy-MT2 的下载入口。每项独立显示安装状态和下载进度，失败后可重试。GPU 草稿需要 Vulkan 运行时及 Hy-MT2，设置页会显示缺少的文件。Hy-MT2 的约 1.13 GB 权重供 GPU 草稿和定稿共用，首次使用时加载。Argos 语言包供自动、CPU 模式和 GPU 兜底使用。模型写入 `~/.config/auto-translate`，在 Windows 上即 `%USERPROFILE%\.config\auto-translate`。
 
 网络环境无法访问某个官方模型源时，可将 [模型清单](../sidecar/model-sources.json) 列出的文件放入同一个目录，按 [翻译进程说明](../sidecar/README.md) 校验并导入到设置显示的模型目录。安装、模型和 WebView2 就绪后，可断网启动、播放并翻译。
 
@@ -57,7 +57,7 @@ python -B -m unittest discover -s sidecar -v
 
 Rust 测试中的 `system_audio_reaches_chinese_subtitles` 会实际播放指定 WAV 并监听默认输出设备，默认跳过。执行前选择可正常播放的输出设备，设好 `AUTOTRANSLATE_SMOKE_MODELS`、`AUTOTRANSLATE_SMOKE_WORKER`、`AUTOTRANSLATE_SMOKE_WAV`，分别指向模型目录、翻译进程 EXE 和 whisper.cpp 的 `jfk.wav` 测试素材。运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml system_audio_reaches_chinese_subtitles -- --ignored`。
 
-设置 `AUTOTRANSLATE_SMOKE_ACCELERATION=gpu` 可用同一测试验证自动选中 Vulkan。设置 `AUTOTRANSLATE_SMOKE_ACCELERATION=fallback` 和 `VK_LOADER_DRIVERS_DISABLE=*` 可隐藏驱动，验证显式请求 Vulkan 时同一个程序回退到 CPU 并继续生成字幕。完成后清除两个测试环境变量。
+设置 `AUTOTRANSLATE_SMOKE_ACCELERATION=gpu` 可验证自动选中 Vulkan 转写及 Argos 草稿。设为 `gpu-drafts` 可验证显式 GPU 模式的转写和草稿都使用 Vulkan。设为 `fallback` 并用 `VK_LOADER_DRIVERS_DISABLE=*` 隐藏驱动，可验证显式 GPU 模式回退到 CPU 后继续生成字幕。完成后清除测试环境变量。
 
 可选环境变量 `AUTOTRANSLATE_SMOKE_MODEL` 接受 `low`、`medium` 或 `high`，用同一段系统音频验证每档从转写到中文字幕的链路。测试通过仅表明链路能运行，识别质量和延迟需用实际影视对白比较。
 

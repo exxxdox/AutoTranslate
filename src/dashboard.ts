@@ -11,9 +11,10 @@ const advancedRules = ['vadFrame', 'vadGate', 'vadRms', 'vadWorker', 'preRollAnd
 const metrics = ['signalRms', 'vadGain', 'bufferedAudio', 'liveSilence'] as const
 const cutMetrics = ['bufferedAudio', 'cutSpeech', 'queueDepth'] as const
 const cuts = { preview: 'cutPreview', silence: 'cutSilence', longPause: 'cutLongPause', limit: 'cutLimit' } as const
-const routes = { passthrough: 'routeDirect', argos: 'routeArgos', hyMt: 'routeHyMt' } as const
-const routeNames = { passthrough: 'OpenCC', argos: 'Argos', hyMt: 'Hy-MT2' } as const
-const stageStates = { working: 'stepWorking', done: 'stepDone', empty: 'stepEmpty', error: 'stepError' } as const
+const routeNames = { passthrough: 'OpenCC', argos: 'Argos · CPU', hyMt: 'Hy-MT2 · CPU', hyMtVulkan: 'Hy-MT2 · Vulkan' } as const
+const stageStates = {
+  working: 'stepWorking', done: 'stepDone', empty: 'stepEmpty', error: 'stepError', cancelled: 'stepCancelled',
+} as const
 const presets = { low: 'asrModelLow', medium: 'asrModelMedium', high: 'asrModelHigh' } as const
 
 type Locale = keyof typeof copy
@@ -126,7 +127,7 @@ export const dashboardMarkup = `
             <h2 id="result-${key}-title" data-copy="${key === 'recognition' ? 'sourceResult' : 'translationResult'}"></h2>
             <p id="result-${key}-meta" class="muted text-xs tabular-nums"></p>
           </div>
-          <p id="result-${key}-model" class="muted text-xs"></p>
+          <p id="result-${key}-model" class="muted text-xs" hidden></p>
           <div id="result-${key}-text" class="result-text" tabindex="0" role="region" aria-labelledby="result-${key}-title"></div>
         </section>`).join('')}
       </div>
@@ -249,9 +250,12 @@ export function bindDashboard(root: HTMLElement) {
       meta.textContent = result
         ? [fragment(result), source, result.elapsedMs == null ? '' : ms(result.elapsedMs)].filter(Boolean).join(' · ')
         : ''
+      // Keep a displayed translation attributed to the route that produced it.
+      const route = (translationResult ?? trace.translation)?.route
       model.textContent = key === 'recognition'
         ? [`Qwen3-ASR · ${t(presets[settings.asrModel])}`, status.backend?.toUpperCase()].filter(Boolean).join(' · ')
-        : t(translationResult ? routes[translationResult.route] : 'translationRoutes')
+        : route === 'passthrough' ? t('routeDirect') : route ? routeNames[route] : ''
+      model.hidden = !model.textContent
       const message = result?.text || t(result ? stageStates[result.state] : 'noResult')
       if (text.textContent !== message) text.textContent = message
       text.dataset.empty = String(!result?.text)

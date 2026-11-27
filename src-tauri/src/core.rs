@@ -90,6 +90,10 @@ impl<T> Queue<T> {
         self.jobs.pop_front()
     }
 
+    pub fn front(&self) -> Option<&T> {
+        self.jobs.front()
+    }
+
     pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
         self.jobs.retain(keep);
     }

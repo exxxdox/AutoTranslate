@@ -1,8 +1,13 @@
 import io
 import json
+import threading
 import unittest
+from contextlib import ExitStack, contextmanager, nullcontext
+from pathlib import Path
+from unittest.mock import patch
 
-from worker import SUPPORTED_LANGUAGES, check_ready, serve, translate_subtitle
+from hy_mt import DraftCancellation, TranslationCancelled
+from worker import SUPPORTED_LANGUAGES, check_ready, make_translator, serve, translate_subtitle
 
 
 class WorkerTest(unittest.TestCase):
@@ -72,7 +77,7 @@ class WorkerTest(unittest.TestCase):
                                '{"id":4,"language":"ja","text":"こんばんは"}\n')
         outgoing = io.StringIO()
 
-        def translate(language, text, final):
+        def translate(language, text, final, _progress, _cancel):
             self.assertFalse(final)
             return translate_subtitle(language, text, lambda *_: '晚上好', str)
 
@@ -92,7 +97,7 @@ class WorkerTest(unittest.TestCase):
         ]
         outgoing = io.StringIO()
 
-        def translate(language, text, final):
+        def translate(language, text, final, _progress, _cancel):
             if text == 'missing':
                 raise LookupError('missing_models')
             return '混元' if final else 'Argos'
@@ -113,6 +118,121 @@ class WorkerTest(unittest.TestCase):
 
         serve(incoming, outgoing, None, check_ready)
         self.assertEqual(json.loads(outgoing.getvalue()), {'id': 0, 'error': 'missing_models'})
+
+    def test_gpu_drafts_use_vulkan_and_report_cpu_argos_fallback(self):
+        outgoing = io.StringIO()
+        requests = [
+            {'id': 1, 'language': 'ja', 'text': 'first'},
+            {'id': 2, 'language': 'en', 'text': 'fails'},
+            {'id': 3, 'language': 'en', 'text': 'again'},
+            {'id': 4, 'language': 'en', 'text': 'final', 'final': True},
+        ]
+        with ExitStack() as scope, \
+                patch('worker.start_translation', side_effect=lambda *_, **kw: nullcontext('server')) as start, \
+                patch('worker.translate_draft', side_effect=['測試', OSError('Vulkan transport interrupted')]), \
+                patch('worker.translate_direct', return_value='定稿'):
+            translate = make_translator(Path('.'), 'gpu', lambda *_: 'Argos', lambda t: t.replace('測試', '测试'), scope)
+            serve(io.StringIO(''.join(json.dumps(request) + '\n' for request in requests)), outgoing, translate)
+        replies = [json.loads(line) for line in outgoing.getvalue().splitlines()]
+        self.assertEqual(replies, [
+            {'id': 1, 'state': 'working', 'route': 'hyMtVulkan', 'ready': False},
+            {'id': 1, 'state': 'working', 'route': 'hyMtVulkan'}, {'id': 1, 'text': '测试'},
+            {'id': 2, 'state': 'working', 'route': 'hyMtVulkan'},
+            {'id': 2, 'state': 'working', 'route': 'argos'}, {'id': 2, 'text': 'Argos'},
+            {'id': 3, 'state': 'working', 'route': 'argos'}, {'id': 3, 'text': 'Argos'},
+            {'id': 4, 'state': 'working', 'route': 'hyMt'}, {'id': 4, 'text': '定稿'},
+        ])
+        self.assertEqual([call.args[1] for call in start.call_args_list], ['gpu', 'cpu'])
+
+    def test_explicit_gpu_draft_cancellation_is_acknowledged_before_next_request(self):
+        ready = threading.Event()
+        outgoing = io.StringIO()
+
+        def incoming():
+            yield '{"id":1,"language":"en","text":"draft"}\n'
+            if ready.wait(2):
+                yield '{"cancel":1}\n'
+                yield '{"id":2,"language":"en","text":"final","final":true}\n'
+
+        def translate(_language, _text, final, progress, cancellation):
+            progress('hyMtVulkan')
+            if final:
+                return '定稿'
+            ready.set()
+            if not cancellation.wait(2):
+                raise RuntimeError('cancel frame not processed')
+            cancellation.check()
+
+        serve(incoming(), outgoing, translate)
+        self.assertEqual([json.loads(line) for line in outgoing.getvalue().splitlines()], [
+            {'id': 1, 'state': 'working', 'route': 'hyMtVulkan'}, {'id': 1, 'cancelled': True},
+            {'id': 2, 'state': 'working', 'route': 'hyMtVulkan'}, {'id': 2, 'text': '定稿'},
+        ])
+
+    def test_cancelled_draft_reuses_only_an_idle_vulkan_server(self):
+        for released in (True, False):
+            with self.subTest(released=released), ExitStack() as scope:
+                opened = []
+                closed = []
+                progress = []
+
+                @contextmanager
+                def open_server(_root, preference, **_options):
+                    opened.append(preference)
+                    try:
+                        yield preference
+                    finally:
+                        closed.append(preference)
+
+                def report(route, *, ready=True):
+                    progress.append(route)
+
+                with patch('worker.start_translation', side_effect=open_server), \
+                        patch('worker.translate_draft', side_effect=TranslationCancelled), \
+                        patch('worker.wait_for_idle', return_value=released) as wait, \
+                        patch('worker.translate_direct', return_value='定稿'):
+                    router = make_translator(Path('.'), 'gpu', lambda *_: 'Argos', str, scope)
+                    with self.assertRaises(TranslationCancelled):
+                        router('en', 'draft', False, report, DraftCancellation())
+                    wait.assert_called_once_with('gpu')
+                    self.assertEqual(closed, [] if released else ['gpu'])
+                    self.assertEqual(router('en', 'final', True, report, DraftCancellation()), '定稿')
+                    self.assertEqual(opened, ['gpu'] if released else ['gpu', 'cpu'])
+                    self.assertEqual(progress[-1], 'hyMtVulkan' if released else 'hyMt')
+
+    def test_cancelling_draft_during_model_load_keeps_the_server_for_the_final(self):
+        cancellation = DraftCancellation()
+        progress = []
+
+        @contextmanager
+        def open_server(*_args, **_kwargs):
+            cancellation.cancel()
+            yield 'warm Vulkan server'
+
+        def report(route, *, ready=True):
+            progress.append((route, ready))
+
+        with ExitStack() as scope, patch('worker.start_translation', side_effect=open_server) as start, \
+                patch('worker.translate_draft') as generate, patch('worker.wait_for_idle') as wait, \
+                patch('worker.translate_direct', return_value='定稿'):
+            router = make_translator(Path('.'), 'gpu', lambda *_: 'Argos', str, scope)
+            with self.assertRaises(TranslationCancelled):
+                router('en', 'draft', False, report, cancellation)
+            self.assertEqual(router('en', 'final', True, report, DraftCancellation()), '定稿')
+        self.assertEqual(progress, [('hyMtVulkan', False), ('hyMtVulkan', True)])
+        start.assert_called_once()
+        generate.assert_not_called()
+        wait.assert_not_called()
+
+    def test_auto_and_cpu_use_argos_drafts_and_opencc_bypasses_models(self):
+        for preference in ('auto', 'cpu'):
+            with self.subTest(preference=preference), ExitStack() as scope, patch('worker.start_translation') as start:
+                routes = []
+                router = make_translator(Path('.'), preference, lambda *_: 'Argos', str, scope)
+                self.assertEqual(router('ja', 'draft', False, routes.append, DraftCancellation()), 'Argos')
+                self.assertEqual(router('yue', '原文', True, routes.append, DraftCancellation()), '原文')
+                self.assertEqual(routes, ['argos', 'passthrough'])
+                start.assert_not_called()
 
 
 if __name__ == '__main__':

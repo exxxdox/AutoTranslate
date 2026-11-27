@@ -1,6 +1,6 @@
 use crate::asr::Acceleration;
 use crate::worker;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -14,6 +14,20 @@ struct Reply {
     id: u64,
     text: Option<String>,
     error: Option<String>,
+    state: Option<String>,
+    route: Option<TranslationRoute>,
+    ready: Option<bool>,
+    #[serde(default)]
+    cancelled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TranslationRoute {
+    Passthrough,
+    Argos,
+    HyMt,
+    HyMtVulkan,
 }
 
 pub struct Translator {
@@ -21,11 +35,15 @@ pub struct Translator {
     input: ChildStdin,
     output: Receiver<Reply>,
     id: u64,
+    acceleration: Acceleration,
     direct_ready: bool,
 }
 
+#[derive(Debug)]
 pub enum TranslationError {
     Worker,
+    Cancelled,
+    CancelTimeout,
     Unsupported,
     Models,
     Request,
@@ -76,9 +94,19 @@ impl Translator {
             input,
             output,
             id: 0,
+            acceleration,
             direct_ready: false,
         };
-        worker.request("", "", false, stop, Duration::from_secs(25))?;
+        let id = worker.send("", "", false)?;
+        receive_reply(
+            id,
+            &mut worker.input,
+            &worker.output,
+            stop,
+            Duration::from_secs(25),
+            || false,
+            |_, _| {},
+        )?;
         Ok(worker)
     }
 
@@ -88,35 +116,48 @@ impl Translator {
         text: &str,
         finalized: bool,
         stop: &AtomicBool,
+        should_cancel: impl Fn() -> bool,
+        mut on_route: impl FnMut(TranslationRoute, bool),
     ) -> Result<String, TranslationError> {
-        let direct = finalized && !matches!(language, "zh" | "yue");
-        // A first final may verify the model and start both GPU and CPU runtimes.
-        let timeout = match (direct, self.direct_ready) {
-            (true, false) => 80,
-            (true, true) => 20,
-            _ => 6,
+        let direct = (finalized || self.acceleration == Acceleration::Gpu)
+            && !matches!(language, "zh" | "yue");
+        // A GPU final can encounter a cold CPU fallback even after Vulkan was warmed.
+        let timeout = if !direct {
+            6
+        } else if !self.direct_ready || (finalized && self.acceleration == Acceleration::Gpu) {
+            80
+        } else {
+            20
         };
-        let result = self.request(
-            language,
-            text,
-            finalized,
+        let id = self.send(language, text, finalized)?;
+        let mut route = None;
+        let result = receive_reply(
+            id,
+            &mut self.input,
+            &self.output,
             stop,
             Duration::from_secs(timeout),
+            || !finalized && should_cancel(),
+            |actual, ready| {
+                route = Some(actual);
+                on_route(actual, ready);
+            },
         );
-        if direct {
+        if matches!(
+            route,
+            Some(TranslationRoute::HyMt | TranslationRoute::HyMtVulkan)
+        ) {
             self.direct_ready = result.is_ok();
         }
         result
     }
 
-    fn request(
+    fn send(
         &mut self,
         language: &str,
         text: &str,
         finalized: bool,
-        stop: &AtomicBool,
-        timeout: Duration,
-    ) -> Result<String, TranslationError> {
+    ) -> Result<u64, TranslationError> {
         let id = self.id;
         self.id += 1;
         writeln!(
@@ -125,21 +166,69 @@ impl Translator {
             json!({"id": id, "language": language, "text": text, "final": finalized})
         )
         .map_err(|_| TranslationError::Worker)?;
-        let deadline = Instant::now() + timeout;
-        while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-            match self.output.recv_timeout(Duration::from_millis(50)) {
-                Ok(reply) if reply.id == id => {
-                    return match reply.error.as_deref() {
-                        Some("missing_models") => Err(TranslationError::Models),
-                        Some("unsupported_language") => Err(TranslationError::Unsupported),
-                        Some(_) => Err(TranslationError::Request),
-                        None => reply.text.ok_or(TranslationError::Worker),
-                    };
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                _ => break,
+        Ok(id)
+    }
+}
+
+fn receive_reply(
+    id: u64,
+    input: &mut impl Write,
+    output: &Receiver<Reply>,
+    stop: &AtomicBool,
+    timeout: Duration,
+    should_cancel: impl Fn() -> bool,
+    mut on_route: impl FnMut(TranslationRoute, bool),
+) -> Result<String, TranslationError> {
+    let mut deadline = Instant::now() + timeout;
+    let mut route = None;
+    let mut ready = false;
+    let mut cancelled = false;
+    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+        if !cancelled && route == Some(TranslationRoute::HyMtVulkan) && should_cancel() {
+            writeln!(input, "{}", json!({"cancel": id}))
+                .map_err(|_| TranslationError::CancelTimeout)?;
+            cancelled = true;
+            if ready {
+                deadline = deadline.min(Instant::now() + Duration::from_secs(2));
             }
         }
+        match output.recv_timeout(Duration::from_millis(25)) {
+            Ok(reply) if reply.id == id => {
+                if reply.state.as_deref() == Some("working") {
+                    let is_ready = reply.ready.unwrap_or(true);
+                    if let Some(actual) = reply.route
+                        && (route != Some(actual) || ready != is_ready)
+                    {
+                        route = Some(actual);
+                        on_route(actual, is_ready);
+                    }
+                    // A cancelled cold request can reuse the work of starting the server.
+                    if cancelled && is_ready && !ready {
+                        deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+                    }
+                    ready = is_ready;
+                    continue;
+                }
+                if cancelled
+                    || reply.cancelled
+                    || (route == Some(TranslationRoute::HyMtVulkan) && should_cancel())
+                {
+                    return Err(TranslationError::Cancelled);
+                }
+                return match reply.error.as_deref() {
+                    Some("missing_models") => Err(TranslationError::Models),
+                    Some("unsupported_language") => Err(TranslationError::Unsupported),
+                    Some(_) => Err(TranslationError::Request),
+                    None => reply.text.ok_or(TranslationError::Worker),
+                };
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            _ => break,
+        }
+    }
+    if cancelled || (route == Some(TranslationRoute::HyMtVulkan) && should_cancel()) {
+        Err(TranslationError::CancelTimeout)
+    } else {
         Err(TranslationError::Worker)
     }
 }
@@ -148,5 +237,91 @@ impl Drop for Translator {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vulkan_draft_sends_one_cancel_and_waits_for_the_matching_terminal_reply() {
+        let (sender, receiver) = mpsc::channel();
+        for line in [
+            r#"{"id":8,"state":"working","route":"hyMtVulkan","ready":false}"#,
+            r#"{"id":8,"state":"working","route":"hyMtVulkan","ready":true}"#,
+            r#"{"id":8,"cancelled":true}"#,
+            r#"{"id":9,"text":"定稿"}"#,
+        ] {
+            sender.send(serde_json::from_str(line).unwrap()).unwrap();
+        }
+        let mut written = Vec::new();
+        let stop = AtomicBool::new(false);
+        let mut route = None;
+        let result = receive_reply(
+            8,
+            &mut written,
+            &receiver,
+            &stop,
+            Duration::from_secs(1),
+            || true,
+            |value, ready| route = Some((value, ready)),
+        );
+        assert!(matches!(result, Err(TranslationError::Cancelled)));
+        assert_eq!(route, Some((TranslationRoute::HyMtVulkan, true)));
+        assert_eq!(
+            String::from_utf8(written).unwrap().trim(),
+            r#"{"cancel":8}"#
+        );
+        assert_eq!(receiver.try_recv().unwrap().id, 9);
+    }
+
+    #[test]
+    fn argos_route_does_not_receive_vulkan_preemption_control() {
+        let (sender, receiver) = mpsc::channel();
+        for line in [
+            r#"{"id":3,"state":"working","route":"argos"}"#,
+            r#"{"id":3,"text":"草稿"}"#,
+        ] {
+            sender.send(serde_json::from_str(line).unwrap()).unwrap();
+        }
+        let mut written = Vec::new();
+        let stop = AtomicBool::new(false);
+        let result = receive_reply(
+            3,
+            &mut written,
+            &receiver,
+            &stop,
+            Duration::from_secs(1),
+            || true,
+            |_, _| {},
+        );
+        assert_eq!(result.unwrap(), "草稿");
+        assert!(written.is_empty());
+    }
+
+    #[test]
+    fn a_finished_draft_is_suppressed_if_a_final_arrives_with_its_reply() {
+        let (sender, receiver) = mpsc::channel();
+        for line in [
+            r#"{"id":3,"state":"working","route":"hyMtVulkan"}"#,
+            r#"{"id":3,"text":"草稿"}"#,
+        ] {
+            sender.send(serde_json::from_str(line).unwrap()).unwrap();
+        }
+        let mut written = Vec::new();
+        let stop = AtomicBool::new(false);
+        let polled = std::cell::Cell::new(false);
+        let result = receive_reply(
+            3,
+            &mut written,
+            &receiver,
+            &stop,
+            Duration::from_secs(1),
+            || polled.replace(true),
+            |_, _| {},
+        );
+        assert!(matches!(result, Err(TranslationError::Cancelled)));
+        assert!(written.is_empty());
     }
 }

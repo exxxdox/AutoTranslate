@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { copy, type CopyKey } from './copy'
 import { bindDashboard, dashboardMarkup } from './dashboard'
-import { defaults, modelDownloadState, modelGroups, setSubtitleStyle,
+import { defaults, gpuDraftInstallNotice, modelDownloadState, modelGroups, setSubtitleStyle,
   type ModelGroup, type ModelProgress, type ModelStatus, type Option, type Settings, type Status, type Timing, type Usage } from './state'
 import { formatSpeechLanguages, getLocale } from './presentation'
 import { applyTrace, emptyTrace, type PipelineConfig, type PipelineEvent } from './trace'
@@ -65,7 +65,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
               </div>
               <div class="grid content-start gap-1">
                 <label for="acceleration" class="text-sm" data-copy="acceleration"></label>
-                <select id="acceleration" class="control w-full" aria-describedby="acceleration-help">
+                <select id="acceleration" class="control w-full" aria-describedby="acceleration-help gpu-draft-install-notice">
                   <option value="auto" data-copy="accelerationAuto"></option>
                   <option value="cpu">CPU</option>
                   <option value="gpu">GPU (Vulkan)</option>
@@ -74,6 +74,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
               <div class="model-help muted text-xs">
                 <p id="asr-model-help" data-copy="asrModelHelp"></p>
                 <p id="acceleration-help" data-copy="accelerationHelp"></p>
+                <p id="gpu-draft-install-notice" class="mt-1 font-medium" hidden></p>
               </div>
             </div>
             <div class="model-grid mt-2.5 grid gap-2">
@@ -189,6 +190,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const detectedLanguage = byId('detected-language')
   const supportedLanguages = byId('supported-languages')
   const acceleration = byId<HTMLSelectElement>('acceleration')
+  const draftNotice = byId('gpu-draft-install-notice')
   const translatedNodes = root.querySelectorAll<HTMLElement>('[data-copy]')
   const fixedInputs = [language, device, fontSize, opacity, position, monitor]
 
@@ -248,6 +250,9 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   }
 
   function renderModels(active: boolean) {
+    const notice = gpuDraftInstallNotice(settings.acceleration, modelInventory.get('finalTranslation'), modelInventory.get('gpuRuntime'))
+    draftNotice.textContent = notice ? message(notice) : ''
+    draftNotice.hidden = notice === null
     for (const { group, button, state, progress, file } of modelRows) {
       const model = modelInventory.get(group)
       const downloading = pending === group

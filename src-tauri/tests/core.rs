@@ -70,6 +70,7 @@ fn a_final_evicts_a_draft_and_finals_stay_in_order() {
         Some("draft")
     );
     assert_eq!(queue.len(), 3);
+    assert_eq!(queue.front(), Some(&"first"));
     assert_eq!(queue.pop(), Some("first"));
     assert_eq!(queue.pop(), Some("second"));
     assert_eq!(queue.pop(), Some("draft"));

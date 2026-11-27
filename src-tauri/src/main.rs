@@ -4,6 +4,7 @@ mod asr;
 mod audio;
 mod commands;
 mod core;
+mod draft;
 mod japanese;
 mod job;
 mod lifecycle;

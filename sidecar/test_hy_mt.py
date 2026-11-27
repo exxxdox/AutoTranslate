@@ -1,12 +1,13 @@
 import contextlib
 import io
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from hy_mt import start_translation, translate_direct
+from hy_mt import DraftCancellation, TranslationCancelled, start_translation, translate_direct, translate_draft, wait_for_idle
 from models import checksum
 
 
@@ -51,6 +52,11 @@ class DirectTranslationTest(unittest.TestCase):
                     with start_translation(root, preference) as result:
                         self.assertEqual(result, (1234, 'token'))
                     self.assertEqual(calls, expected)
+                calls = []
+                with self.assertRaises(LookupError):
+                    with start_translation(root, 'gpu', gpu_only=True):
+                        self.fail('GPU-only drafts cannot fall back to Hy-MT2 CPU')
+                self.assertEqual(calls, ['gpu'])
 
     def test_only_returns_a_completed_translation_and_keeps_spoken_input_separate(self):
         connection = MagicMock()
@@ -72,3 +78,46 @@ class DirectTranslationTest(unittest.TestCase):
             self.assertEqual(json.loads(body)['messages'][-1], {'role': 'user', 'content': source})
             with self.assertRaisesRegex(ValueError, 'Incomplete'):
                 translate_direct((1234, 'test token'), source)
+
+    def test_cancellable_draft_collects_streaming_content_without_changing_the_request(self):
+        connection = MagicMock()
+        payload = io.BytesIO(
+            b'data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}\n\n'
+            + ('data: ' + json.dumps({'choices': [{'delta': {'content': '不要'}, 'finish_reason': None}]}) + '\n\n').encode()
+            + ('data: ' + json.dumps({'choices': [{'delta': {'content': '寄出'}, 'finish_reason': None}]}) + '\n\n').encode()
+            + b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        payload.status = 200
+        connection.getresponse.return_value = payload
+        with patch('hy_mt.http.client.HTTPConnection', return_value=connection):
+            self.assertEqual(translate_draft((1234, 'token'), 'Do not send it.', DraftCancellation()), '不要寄出')
+        request = json.loads(connection.request.call_args.args[2])
+        self.assertTrue(request['stream'])
+        self.assertEqual(request['messages'][-1]['content'], 'Do not send it.')
+
+    def test_cancel_shuts_down_the_active_draft_socket(self):
+        connection = MagicMock()
+        cancellation = DraftCancellation()
+
+        def response():
+            cancellation.cancel()
+            raise OSError('socket shut down')
+
+        connection.getresponse.side_effect = response
+        with patch('hy_mt.http.client.HTTPConnection', return_value=connection):
+            with self.assertRaises(TranslationCancelled):
+                translate_draft((1234, 'token'), 'Do not send it.', cancellation)
+        connection.sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+
+    def test_slot_probe_requires_the_slot_to_be_idle(self):
+        connection = MagicMock()
+        busy = io.BytesIO()
+        busy.status = 503
+        running = io.BytesIO(b'[{"id":0,"is_processing":true}]')
+        running.status = 200
+        idle = io.BytesIO(b'[{"id":0,"is_processing":false}]')
+        idle.status = 200
+        connection.getresponse.side_effect = [busy, running, idle]
+        with patch('hy_mt.http.client.HTTPConnection', return_value=connection):
+            self.assertTrue(wait_for_idle((1234, 'token')))
+        connection.request.assert_called_with(
+            'GET', '/slots?fail_on_no_slot=1', headers={'Authorization': 'Bearer token'})

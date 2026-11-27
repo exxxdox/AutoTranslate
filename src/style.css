@@ -229,7 +229,7 @@ body[data-view='settings'] {
 .pipeline-step[data-step-state='working'] { --step-accent: #a5d5ff; border-color: var(--step-accent); background: #202d44; }
 .pipeline-step[data-step-state='done'] { --step-accent: #a2dfbc; border-color: #436957; }
 .pipeline-step[data-step-state='error'] { --step-accent: #ffb7ab; border-color: #985e58; }
-.pipeline-step:is([data-step-state='held'], [data-step-state='empty']) { --step-accent: #ffd792; border-color: #7c6545; }
+.pipeline-step:is([data-step-state='held'], [data-step-state='empty'], [data-step-state='cancelled']) { --step-accent: #ffd792; border-color: #7c6545; }
 
 @media (width < 46.25rem) {
   .pipeline-step { grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; padding-inline: 0.625rem; }
