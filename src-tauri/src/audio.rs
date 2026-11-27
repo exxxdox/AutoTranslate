@@ -8,6 +8,12 @@ const SPEAKER_FRONT_CENTER: u32 = 0x4;
 const IDLE_PAUSE: Duration = Duration::from_millis(600);
 const ENDPOINT_CHECK: Duration = Duration::from_millis(500);
 
+pub enum CaptureEvent {
+    Samples(Vec<f32>),
+    Idle(Duration),
+    Discontinuity,
+}
+
 struct ComApartment;
 
 impl ComApartment {
@@ -54,7 +60,7 @@ pub fn devices() -> Result<Vec<(String, String)>, String> {
 pub fn capture(
     device_id: Option<&str>,
     stop: &AtomicBool,
-    mut on_packet: impl FnMut(Option<Vec<f32>>),
+    mut on_packet: impl FnMut(CaptureEvent),
 ) -> Result<(), String> {
     let _apartment = ComApartment::open()?;
     let enumerator = DeviceEnumerator::new().map_err(|error| error.to_string())?;
@@ -77,11 +83,11 @@ pub fn capture(
         ) {
             Ok(None) => return Ok(()),
             Ok(Some(next_device)) => {
-                on_packet(None);
+                on_packet(CaptureEvent::Discontinuity);
                 device = next_device;
             }
             Err(error) => {
-                on_packet(None);
+                on_packet(CaptureEvent::Discontinuity);
                 return Err(error.to_string());
             }
         }
@@ -94,7 +100,7 @@ fn stream_endpoint(
     enumerator: &DeviceEnumerator,
     follow_default: bool,
     stop: &AtomicBool,
-    on_packet: &mut impl FnMut(Option<Vec<f32>>),
+    on_packet: &mut impl FnMut(CaptureEvent),
 ) -> Result<Option<Device>, wasapi::WasapiError> {
     let id = device.get_id()?;
     let mut client = device.get_iaudioclient()?;
@@ -143,15 +149,16 @@ fn stream_endpoint(
                 let samples = mono_pcm(&bytes, frames as usize, info.flags.silent);
                 // Idle silence can carry repeated WASAPI glitch flags after playback stops.
                 if info.flags.data_discontinuity && samples.iter().any(|sample| *sample != 0.0) {
-                    on_packet(None);
+                    on_packet(CaptureEvent::Discontinuity);
                 }
-                on_packet(Some(samples));
+                on_packet(CaptureEvent::Samples(samples));
                 last_packet = Some(Instant::now());
             }
-            if !stop.load(Ordering::Acquire) && take_idle_pause(&mut last_packet, Instant::now()) {
-                // The endpoint may stop sending packets altogether when playback pauses.
-                // Cover the VAD lookback as well as the silence required to finalize a segment.
-                on_packet(Some(vec![0.0; SAMPLE_RATE]));
+            if !stop.load(Ordering::Acquire)
+                && let Some(elapsed) = idle_duration(last_packet, Instant::now())
+            {
+                // A paused endpoint can stop sending packets before the segment's silence deadline.
+                on_packet(CaptureEvent::Idle(elapsed));
             }
         }
         Ok(None)
@@ -161,12 +168,9 @@ fn stream_endpoint(
     result
 }
 
-fn take_idle_pause(last_packet: &mut Option<Instant>, now: Instant) -> bool {
-    if last_packet.is_some_and(|last| now.duration_since(last) >= IDLE_PAUSE) {
-        *last_packet = None;
-        return true;
-    }
-    false
+fn idle_duration(last_packet: Option<Instant>, now: Instant) -> Option<Duration> {
+    let elapsed = now.checked_duration_since(last_packet?)?;
+    (elapsed >= IDLE_PAUSE).then_some(elapsed)
 }
 
 fn mono_pcm(raw: &[u8], frames: usize, silent: bool) -> Vec<f32> {
@@ -207,12 +211,16 @@ mod tests {
     }
 
     #[test]
-    fn idle_playback_completes_the_pending_utterance_once() {
+    fn idle_reports_elapsed_time_until_real_packets_resume() {
         let last = Instant::now();
-        let mut last_packet = Some(last);
-
-        assert!(!take_idle_pause(&mut last_packet, last));
-        assert!(take_idle_pause(&mut last_packet, last + IDLE_PAUSE));
-        assert!(!take_idle_pause(&mut last_packet, last + IDLE_PAUSE * 2));
+        assert_eq!(idle_duration(None, last + IDLE_PAUSE), None);
+        assert_eq!(idle_duration(Some(last), last), None);
+        assert_eq!(
+            idle_duration(Some(last), last + IDLE_PAUSE),
+            Some(IDLE_PAUSE)
+        );
+        let later = last + 2 * IDLE_PAUSE;
+        assert_eq!(idle_duration(Some(last), later), Some(2 * IDLE_PAUSE));
+        assert_eq!(idle_duration(Some(later), later), None);
     }
 }

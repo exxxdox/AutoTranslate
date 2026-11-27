@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct Gate {
     session: u64,
@@ -124,16 +124,63 @@ pub fn samples_to_ms(samples: usize) -> usize {
 }
 
 #[derive(Default)]
+pub struct IdleSilence(usize);
+
+impl IdleSilence {
+    pub fn extend_until(
+        &mut self,
+        elapsed: std::time::Duration,
+        limit: usize,
+        samples: &mut Vec<f32>,
+    ) {
+        let elapsed_samples = elapsed.as_nanos() * SAMPLE_RATE as u128 / 1_000_000_000;
+        let silence = elapsed_samples.min(limit as u128) as usize;
+        // Reports are cumulative so a late or repeated wake cannot add the same silence twice.
+        if silence > self.0 {
+            samples.resize(samples.len() + silence - self.0, 0.0);
+            self.0 = silence;
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct SpeechGate {
     speaking: bool,
     streak: u8,
 }
 
+#[derive(Clone, Copy)]
+pub enum SpeechFrame {
+    Quiet,
+    Candidate,
+    Onset,
+    Voiced,
+}
+
+impl SpeechFrame {
+    pub fn is_speech(self) -> bool {
+        matches!(self, Self::Onset | Self::Voiced)
+    }
+}
+
+impl From<bool> for SpeechFrame {
+    fn from(speech: bool) -> Self {
+        if speech { Self::Voiced } else { Self::Quiet }
+    }
+}
+
+pub fn frame_rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+}
+
 impl SpeechGate {
+    #[cfg(test)]
     pub fn update(&mut self, samples: &[f32], probabilities: &[f32]) -> bool {
-        let audible = !samples.is_empty()
-            && samples.iter().map(|sample| sample * sample).sum::<f32>()
-                >= SILENT_RMS * SILENT_RMS * samples.len() as f32;
+        self.update_with_onset(frame_rms(samples) >= SILENT_RMS, probabilities)
+            .is_speech()
+    }
+
+    pub fn update_with_onset(&mut self, audible: bool, probabilities: &[f32]) -> SpeechFrame {
         let recent = || probabilities.iter().rev().take(3).copied();
         if self.speaking {
             let voiced = audible && recent().any(|value| value >= KEEP_SPEECH);
@@ -142,17 +189,19 @@ impl SpeechGate {
             if self.streak == RELEASE_FRAMES {
                 self.reset();
             }
-            return voiced;
+            return voiced.into();
         } else if audible && recent().any(|value| value >= START_SPEECH) {
             self.streak += 1;
             if self.streak >= START_FRAMES {
                 self.speaking = true;
                 self.streak = 0;
+                return SpeechFrame::Onset;
             }
+            return SpeechFrame::Candidate;
         } else {
             self.streak = 0;
         }
-        self.speaking
+        SpeechFrame::Quiet
     }
 
     pub fn reset(&mut self) {
@@ -203,6 +252,7 @@ pub struct Segmenter {
     speech_start: Option<Instant>,
     speech_end: Option<Instant>,
     end_decision: Option<bool>,
+    limit_continuation: bool,
 }
 
 impl Segmenter {
@@ -225,7 +275,7 @@ impl Segmenter {
     pub fn push(
         &mut self,
         samples: &[f32],
-        speech: bool,
+        speech: impl Into<SpeechFrame>,
         observed_at: Instant,
     ) -> Option<AudioJob> {
         self.push_gated(samples, speech, observed_at, |_| true)
@@ -234,14 +284,29 @@ impl Segmenter {
     pub fn push_gated(
         &mut self,
         samples: &[f32],
-        speech: bool,
+        speech_frame: impl Into<SpeechFrame>,
         observed_at: Instant,
         mut confirm_end: impl FnMut(&[f32]) -> bool,
     ) -> Option<AudioJob> {
+        self.push_pending(samples, speech_frame, observed_at, |audio| {
+            Some(confirm_end(audio))
+        })
+    }
+
+    pub fn push_pending(
+        &mut self,
+        samples: &[f32],
+        speech_frame: impl Into<SpeechFrame>,
+        observed_at: Instant,
+        mut confirm_end: impl FnMut(&[f32]) -> Option<bool>,
+    ) -> Option<AudioJob> {
+        let speech_frame = speech_frame.into();
+        let speech = speech_frame.is_speech();
         if speech {
             self.end_decision = None;
         }
         if self.audio.is_empty() && !speech {
+            self.limit_continuation = false;
             self.preroll.extend_from_slice(samples);
             // 300 ms covers the two-frame start delay plus VAD latency without clipping onsets.
             if self.preroll.len() > PRE_ROLL {
@@ -249,15 +314,29 @@ impl Segmenter {
             }
             return None;
         }
+        // Onset confirmation covers the previous frame, already buffered as quiet audio.
+        let onset_samples = if matches!(speech_frame, SpeechFrame::Onset) {
+            samples.len().min(if self.audio.is_empty() {
+                self.preroll.len()
+            } else {
+                self.quiet
+            })
+        } else {
+            0
+        };
         if self.audio.is_empty() {
             self.audio.append(&mut self.preroll);
             self.segment += 1;
             self.last_preview = 0;
-            self.speech_start = Some(observed_at);
+            self.speech_start = Some(
+                observed_at
+                    .checked_sub(Duration::from_millis(samples_to_ms(onset_samples) as u64))
+                    .unwrap_or(observed_at),
+            );
         }
         self.audio.extend_from_slice(samples);
         if speech {
-            self.voiced += samples.len();
+            self.voiced += samples.len() + onset_samples;
             self.speech_end = Some(observed_at);
             self.quiet = 0;
         } else {
@@ -266,17 +345,18 @@ impl Segmenter {
         let short_pause_in_long_phrase = self.audio.len().saturating_sub(self.quiet) >= LONG_PHRASE
             && self.quiet >= TRAILING_PAD;
         let over_limit = self.audio.len() + samples.len() > MAX_AUDIO;
+        let has_enough_speech = self.voiced >= MIN_SPEECH || self.limit_continuation;
         let cut = if over_limit {
             Cut::Limit
         } else if self.quiet >= END_SILENCE {
             // Noise bursts shorter than the minimum speech length never reach transcription.
-            if self.voiced < MIN_SPEECH {
+            if !has_enough_speech {
                 Cut::Silence
             } else {
-                let confirmed = *self
-                    .end_decision
-                    .get_or_insert_with(|| confirm_end(&self.audio));
-                if confirmed || self.quiet >= END_SILENCE + TURN_HOLD {
+                // Pending requests can be polled without delaying the next audio frame.
+                let decision = self.end_decision.or_else(|| confirm_end(&self.audio));
+                self.end_decision = decision;
+                if decision == Some(true) || self.quiet >= END_SILENCE + TURN_HOLD {
                     Cut::Silence
                 } else {
                     return None;
@@ -288,18 +368,22 @@ impl Segmenter {
             return None;
         };
         self.end_decision = None;
+        // A candidate at the cut still needs its next frame to confirm a new onset.
+        let mut trim = self.quiet.saturating_sub(TRAILING_PAD);
+        if matches!(speech_frame, SpeechFrame::Candidate) {
+            self.preroll.extend_from_slice(samples);
+            trim = trim.max(samples.len());
+        }
         // Keep weak trailing consonants that the VAD may have classified as silence.
-        self.audio.truncate(
-            self.audio
-                .len()
-                .saturating_sub(self.quiet.saturating_sub(TRAILING_PAD)),
-        );
+        self.audio.truncate(self.audio.len().saturating_sub(trim));
         let audio = std::mem::take(&mut self.audio);
         let voiced = std::mem::take(&mut self.voiced);
         let speech_start = self.speech_start.take()?;
         let speech_end = self.speech_end.take()?;
         self.quiet = 0;
-        (voiced >= MIN_SPEECH).then_some(AudioJob {
+        // A short tail immediately following a continuous limit cut belongs to the same utterance.
+        self.limit_continuation = matches!(cut, Cut::Limit) && speech;
+        has_enough_speech.then_some(AudioJob {
             segment: self.segment,
             speech_ms: samples_to_ms(voiced) as u64,
             speech_start,
@@ -330,6 +414,82 @@ impl Segmenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_confirmed_two_frame_response_reaches_transcription() {
+        let mut gate = SpeechGate::default();
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        let voice = [0.05; 1536];
+        let quiet = [0.0; 1536];
+        for frame in 0..2 {
+            let speech = gate.update_with_onset(true, &[0.9; 3]);
+            let observed_at = now + Duration::from_millis(frame * 96);
+            assert!(segmenter.push(&voice, speech, observed_at).is_none());
+        }
+        let job = (2..8)
+            .find_map(|frame| {
+                let speech = gate.update_with_onset(false, &[0.0; 3]);
+                segmenter.push(&quiet, speech, now + Duration::from_millis(frame * 96))
+            })
+            .expect("confirmed response");
+        assert_eq!(job.speech_ms, 192);
+        assert_eq!(job.speech_start, now);
+        assert_eq!(job.speech_end, now + Duration::from_millis(96));
+        assert_eq!(job.samples.len(), voice.len() * 2 + TRAILING_PAD);
+    }
+
+    #[test]
+    fn a_candidate_frame_survives_a_cut_on_the_same_frame() {
+        let mut gate = SpeechGate::default();
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        let first_voice = [0.05; 1536];
+        let second_voice = [0.08; 1536];
+        let quiet = [0.0; 1536];
+        for _ in 0..2 {
+            let speech = gate.update_with_onset(true, &[0.9; 3]);
+            assert!(segmenter.push(&first_voice, speech, now).is_none());
+        }
+        for _ in 0..5 {
+            let speech = gate.update_with_onset(false, &[]);
+            assert!(segmenter.push(&quiet, speech, now).is_none());
+        }
+        let speech = gate.update_with_onset(true, &[0.9; 3]);
+        let first = segmenter
+            .push(&second_voice, speech, now)
+            .expect("the previous phrase ends");
+        assert!(!first.samples.contains(&0.08));
+        let speech = gate.update_with_onset(true, &[0.9; 3]);
+        assert!(segmenter.push(&second_voice, speech, now).is_none());
+        let second = (0..6)
+            .find_map(|_| {
+                let speech = gate.update_with_onset(false, &[]);
+                segmenter.push(&quiet, speech, now)
+            })
+            .expect("the next phrase keeps both onset frames");
+        assert_eq!(second.speech_ms, 192);
+        assert_eq!(second.samples[..3072], [0.08; 3072]);
+    }
+
+    #[test]
+    fn a_short_voiced_tail_survives_a_continuous_limit_cut() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        let voice = [0.05; 1536];
+        let quiet = [0.0; 1536];
+        let first = (0..160)
+            .find_map(|_| segmenter.push(&voice, true, now))
+            .expect("continuous speech reaches the limit");
+        assert!(matches!(first.cut, Cut::Limit));
+        assert!(segmenter.push(&voice, true, now).is_none());
+        let tail = (0..6)
+            .find_map(|_| segmenter.push(&quiet, false, now))
+            .expect("the continuation is transcribed");
+        assert_eq!(tail.segment, first.segment + 1);
+        assert_eq!(tail.speech_ms, 96);
+        assert_eq!(tail.samples.len(), voice.len() + TRAILING_PAD);
+    }
 
     #[test]
     fn segment_diagnostics_report_the_actual_cut_and_active_silence_target() {
@@ -369,6 +529,56 @@ mod tests {
                 assert_eq!(job.is_some(), frame == 6, "gated: {gated}");
             }
         }
+    }
+
+    #[test]
+    fn idle_silence_waits_for_the_full_hold_after_smart_turn_rejects() {
+        let mut segmenter = Segmenter::default();
+        let mut idle = IdleSilence::default();
+        let mut pending = Vec::new();
+        let start = Instant::now();
+        let frame = 1_536;
+        let limit = END_SILENCE + TURN_HOLD + frame * 2;
+        let mut decisions = 0;
+        for _ in 0..2 {
+            assert!(segmenter.push(&vec![0.05; frame], true, start).is_none());
+        }
+
+        for (ms, expected_final) in [(600, false), (1000, false), (1151, false), (1152, true)] {
+            let elapsed = std::time::Duration::from_millis(ms);
+            idle.extend_until(elapsed, limit, &mut pending);
+            let mut frames = pending.chunks_exact(frame);
+            let mut finalized = false;
+            for frame in frames.by_ref() {
+                finalized |= segmenter
+                    .push_gated(frame, false, start + elapsed, |_| {
+                        decisions += 1;
+                        false
+                    })
+                    .is_some();
+            }
+            let remaining = frames.remainder().len();
+            pending.drain(..pending.len() - remaining);
+            assert_eq!(finalized, expected_final, "idle for {ms} ms");
+        }
+        assert_eq!(decisions, 1);
+    }
+
+    #[test]
+    fn idle_silence_never_repeats_elapsed_samples_and_can_start_a_new_pause() {
+        let mut idle = IdleSilence::default();
+        let mut samples = Vec::new();
+        let millis = std::time::Duration::from_millis;
+        idle.extend_until(millis(600), 16_000, &mut samples);
+        idle.extend_until(millis(600), 16_000, &mut samples);
+        idle.extend_until(millis(599), 16_000, &mut samples);
+        assert_eq!(samples.len(), 9_600);
+        idle.extend_until(millis(2000), 16_000, &mut samples);
+        assert_eq!(samples.len(), 16_000);
+        assert!(samples.iter().all(|sample| *sample == 0.0));
+        idle = IdleSilence::default();
+        idle.extend_until(millis(600), 16_000, &mut samples);
+        assert_eq!(samples.len(), 25_600);
     }
 
     fn voiced() -> Vec<f32> {
@@ -527,6 +737,37 @@ mod tests {
         }
         assert_eq!(calls, 1);
         assert!(matches!(job.unwrap().cut, Cut::Silence));
+    }
+
+    #[test]
+    fn smart_turn_pending_accepts_without_waiting_for_the_silence_cap() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        }
+        for frame in 1..=7 {
+            let job =
+                segmenter.push_pending(&[0.0; 1536], false, now, |_| (frame == 7).then_some(true));
+            assert_eq!(job.is_some(), frame == 7);
+        }
+    }
+
+    #[test]
+    fn smart_turn_pending_cannot_extend_the_silence_cap() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        }
+        for frame in 1..=12 {
+            assert_eq!(
+                segmenter
+                    .push_pending(&[0.0; 1536], false, now, |_| None)
+                    .is_some(),
+                frame == 12
+            );
+        }
     }
 
     #[test]

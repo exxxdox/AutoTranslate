@@ -1,4 +1,5 @@
 use crate::asr::{Acceleration, Asr, AsrModel, Backend, Recognition};
+use crate::audio::CaptureEvent;
 use crate::core::{self, AudioJob, Gate, Queue, Segmenter, SpeechGate, samples_to_ms};
 use crate::japanese::JapaneseContinuation;
 use crate::job::{Job, Text};
@@ -8,7 +9,7 @@ use crate::translation::{TranslationError, Translator};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +20,11 @@ const TICK: Duration = Duration::from_millis(25);
 const VAD_WINDOW: usize = 512;
 const VAD_WINDOWS_PER_FRAME: usize = 3;
 const FRAME: usize = VAD_WINDOWS_PER_FRAME * VAD_WINDOW;
+// Cover the longest end decision and frame alignment, then stop synthesizing PCM until playback resumes.
+const IDLE_SILENCE_LIMIT: usize = core::END_SILENCE + core::TURN_HOLD + FRAME * 2;
+const IDLE_REPORT_LIMIT: Duration = Duration::from_nanos(
+    (IDLE_SILENCE_LIMIT as u64 * 1_000_000_000).div_ceil(core::SAMPLE_RATE as u64),
+);
 const VAD_CONTEXT_FRAMES: usize = 4;
 const VAD_THREADS: i32 = 1;
 const QUEUE_CAPACITY: usize = 16;
@@ -168,7 +174,16 @@ enum Output {
 struct Packet {
     generation: u64,
     timestamp: Instant,
-    samples: Vec<f32>,
+    event: CaptureEvent,
+}
+
+impl Packet {
+    fn audio_samples(&self) -> usize {
+        match &self.event {
+            CaptureEvent::Samples(samples) => samples.len(),
+            CaptureEvent::Idle(_) | CaptureEvent::Discontinuity => 0,
+        }
+    }
 }
 
 pub struct Inputs<'a> {
@@ -213,34 +228,62 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
     let (output_tx, output_rx) = mpsc::channel::<Output>();
     // The translate thread owns output_tx; the main loop keeps its own sender for fallback status.
     let loop_output = output_tx.clone();
-    let asr_jobs = Mutex::new(Queue::<Job<AudioJob>>::new(QUEUE_CAPACITY));
+    let asr_jobs = RecognitionQueue::new();
     let translation_jobs = Mutex::new(Queue::<Job<Text>>::new(QUEUE_CAPACITY));
     let capture_generation = AtomicU64::new(0);
+    let queued_audio_samples = AtomicUsize::new(0);
+    let dropped_audio_samples = AtomicUsize::new(0);
+    let overrun_backlog = AtomicUsize::new(0);
     let mut active_session = session.load(Relaxed);
 
     thread::scope(|scope| {
         let output = output_tx.clone();
         let generation = &capture_generation;
+        let queued_samples = &queued_audio_samples;
+        let dropped_samples = &dropped_audio_samples;
+        let backlog = &overrun_backlog;
         scope.spawn(move || {
             let mut recovering = false;
             while !stop.load(Relaxed) {
-                let result = crate::audio::capture(device, stop, |samples| {
-                    let Some(samples) = samples else {
-                        // Discontinuity must invalidate the queue even when it cannot accept a packet.
-                        generation.fetch_add(1, Relaxed);
-                        return;
+                let mut idle_complete = false;
+                let result = crate::audio::capture(device, stop, |event| {
+                    let completes_idle = match &event {
+                        CaptureEvent::Discontinuity => {
+                            // Discontinuity must invalidate the queue even when it cannot accept a packet.
+                            idle_complete = false;
+                            generation.fetch_add(1, Relaxed);
+                            return;
+                        }
+                        CaptureEvent::Samples(_) => {
+                            idle_complete = false;
+                            false
+                        }
+                        CaptureEvent::Idle(_) if idle_complete => return,
+                        CaptureEvent::Idle(elapsed) => *elapsed >= IDLE_REPORT_LIMIT,
                     };
-                    if recovering {
-                        let _ = output.send(Output::Warning(""));
-                        recovering = false;
-                    }
                     let packet = Packet {
                         generation: generation.load(Relaxed),
                         timestamp: Instant::now(),
-                        samples,
+                        event,
                     };
-                    if let Err(TrySendError::Full(_)) = packets_tx.try_send(packet) {
-                        generation.fetch_add(1, Relaxed);
+                    let samples = packet.audio_samples();
+                    if samples > 0 && recovering {
+                        let _ = output.send(Output::Warning(""));
+                        recovering = false;
+                    }
+                    // Account before publishing so the receiver can safely subtract as soon as it gets the packet.
+                    let queued_before = queued_samples.fetch_add(samples, Relaxed);
+                    // Idle reports are cumulative, so a dropped tick has no audio to invalidate.
+                    if let Err(error) = packets_tx.try_send(packet) {
+                        queued_samples.fetch_sub(samples, Relaxed);
+                        if matches!(error, TrySendError::Full(_)) && samples > 0 {
+                            backlog.fetch_max(queued_before, Relaxed);
+                            dropped_samples.fetch_add(samples, Relaxed);
+                            generation.fetch_add(1, Relaxed);
+                        }
+                    } else {
+                        // Retry the last cumulative idle report if the queue was full.
+                        idle_complete = completes_idle;
                     }
                 });
                 if result.is_err() && !stop.load(Relaxed) {
@@ -278,11 +321,29 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         let mut generation = 0;
         let mut visible_segment = 0;
         let mut last_audio_trace = None::<Instant>;
+        let mut last_capture_loss = None::<Instant>;
         let mut combined = Vec::new();
+        let mut idle_silence = core::IdleSilence::default();
         let mut recent_audio = Vec::with_capacity(FRAME * (VAD_CONTEXT_FRAMES + 1));
         let mut vad_audio = Vec::with_capacity(FRAME * VAD_CONTEXT_FRAMES);
         let mut result = Ok(());
         while !stop.load(Relaxed) {
+            let now = Instant::now();
+            if last_capture_loss
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+                && dropped_audio_samples.load(Relaxed) > 0
+            {
+                last_capture_loss = Some(now);
+                let dropped = dropped_audio_samples.swap(0, Relaxed);
+                let queued = overrun_backlog
+                    .swap(0, Relaxed)
+                    .max(queued_audio_samples.load(Relaxed));
+                eprintln!(
+                    "[audio capture] Discarded {} ms of queued or rejected audio ({} ms backlog)",
+                    samples_to_ms(dropped),
+                    samples_to_ms(queued)
+                );
+            }
             let mut reset = generation != capture_generation.load(Relaxed);
             while let Ok(output) = output_rx.try_recv() {
                 match output {
@@ -333,7 +394,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             finalized,
                         ) {
                             visible_segment = job.segment;
-                            let asr_pending = asr_jobs.lock().unwrap().len();
+                            let asr_pending = asr_jobs.pending.lock().unwrap().len();
                             let translation_pending = translation_jobs.lock().unwrap().len();
                             emit(Event::Subtitle(
                                 Subtitle {
@@ -362,6 +423,12 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
             if result.is_err() {
                 break;
             }
+            // Reap a stuck or superseded request even if no new audio frame reaches the gate.
+            if let Some(error) = smart_turn.as_mut().and_then(|turn| turn.maintain().err()) {
+                smart_turn = None;
+                turn_warning = Some(error);
+                let _ = loop_output.send(Output::Warning(error));
+            }
             if let Some(revision) = gate.expire(Instant::now()) {
                 let mut cleared = Subtitle::clear(active_session, visible_segment);
                 cleared.revision = revision;
@@ -380,11 +447,15 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 gate = Gate::new(active_session);
                 segmenter = Segmenter::default();
                 speech_gate.reset();
+                if let Some(turn) = smart_turn.as_mut() {
+                    turn.cancel();
+                }
                 combined.clear();
+                idle_silence = core::IdleSilence::default();
                 recent_audio.clear();
                 visible_segment = 0;
                 last_audio_trace = None;
-                *asr_jobs.lock().unwrap() = Queue::new(QUEUE_CAPACITY);
+                *asr_jobs.pending.lock().unwrap() = Queue::new(QUEUE_CAPACITY);
                 *translation_jobs.lock().unwrap() = Queue::new(QUEUE_CAPACITY);
                 emit(Event::DetectedLanguage(None));
                 emit(Event::Subtitle(Subtitle::clear(active_session, 0), None));
@@ -393,48 +464,74 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     data: TraceData::Reset,
                 }));
             }
-            let Some(packet) = packet.filter(|packet| packet.generation == generation) else {
+            let Some(packet) = packet else {
                 continue;
             };
-            combined.extend_from_slice(&packet.samples);
+            let packet_samples = packet.audio_samples();
+            queued_audio_samples.fetch_sub(packet_samples, Relaxed);
+            if packet.generation != generation {
+                dropped_audio_samples.fetch_add(packet_samples, Relaxed);
+                continue;
+            }
+            match packet.event {
+                CaptureEvent::Samples(samples) => {
+                    idle_silence = core::IdleSilence::default();
+                    combined.extend_from_slice(&samples);
+                }
+                CaptureEvent::Idle(elapsed) => {
+                    idle_silence.extend_until(elapsed, IDLE_SILENCE_LIMIT, &mut combined);
+                }
+                CaptureEvent::Discontinuity => continue,
+            }
             let mut frames = combined.chunks_exact(FRAME);
             for frame in frames.by_ref() {
-                recent_audio.extend_from_slice(frame);
-                // Silero needs recent context to avoid treating every short frame as a new recording.
-                if recent_audio.len() > FRAME * VAD_CONTEXT_FRAMES {
-                    recent_audio.drain(..FRAME);
-                }
-                let gain = vad_gain(&recent_audio);
-                vad_audio.clear();
-                vad_audio.extend(recent_audio.iter().map(|sample| sample * gain));
-                if vad.detect_speech(&vad_audio).is_err() {
-                    result = Err("asr_failed");
-                    break;
-                }
-                let probabilities = vad.probabilities();
-                let speech = speech_gate.update(frame, probabilities);
-                let mut turn_failed = false;
+                let rms = core::frame_rms(frame);
+                let audible = rms >= core::SILENT_RMS;
+                let (gain, input) = vad_input(frame, audible, &mut recent_audio, &mut vad_audio);
+                let probabilities = if let Some(input) = input {
+                    if vad.detect_speech(input).is_err() {
+                        result = Err("asr_failed");
+                        break;
+                    }
+                    vad.probabilities()
+                } else {
+                    &[]
+                };
+                let speech_frame = speech_gate.update_with_onset(audible, probabilities);
+                let speech = speech_frame.is_speech();
+                let mut turn_error = None;
                 let mut turn_score = None;
                 let final_audio = match smart_turn.as_mut() {
-                    Some(turn) => segmenter.push_gated(frame, speech, packet.timestamp, |audio| {
-                        match turn.probability(audio, stop) {
-                            Ok(probability) => {
-                                turn_score = Some(probability);
-                                probability >= TURN_THRESHOLD
-                            }
-                            Err(_) => {
-                                turn_failed = true;
-                                true
-                            }
+                    Some(turn) => {
+                        if speech {
+                            turn.cancel();
                         }
-                    }),
-                    None => segmenter.push(frame, speech, packet.timestamp),
+                        let audio = segmenter.push_pending(
+                            frame,
+                            speech_frame,
+                            packet.timestamp,
+                            |audio| match turn.poll(audio) {
+                                Ok(probability) => {
+                                    turn_score = probability;
+                                    probability.map(|value| value >= TURN_THRESHOLD)
+                                }
+                                Err(error) => {
+                                    turn_error = Some(error);
+                                    Some(true)
+                                }
+                            },
+                        );
+                        if audio.is_some() {
+                            turn.cancel();
+                        }
+                        audio
+                    }
+                    None => segmenter.push(frame, speech_frame, packet.timestamp),
                 };
-                if turn_failed {
-                    // A dead worker must not add a 500 ms stall to every pause.
+                if let Some(error) = turn_error {
                     smart_turn = None;
-                    turn_warning = Some("smart_turn_unavailable");
-                    let _ = loop_output.send(Output::Warning("smart_turn_unavailable"));
+                    turn_warning = Some(error);
+                    let _ = loop_output.send(Output::Warning(error));
                 }
                 if let Some(probability) = turn_score {
                     emit(Event::Trace(Trace {
@@ -449,9 +546,6 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 let now = Instant::now();
                 if last_audio_trace.is_none_or(|last| now.duration_since(last) >= TRACE_INTERVAL) {
                     last_audio_trace = Some(now);
-                    let rms = (frame.iter().map(|sample| sample * sample).sum::<f32>()
-                        / frame.len() as f32)
-                        .sqrt();
                     let probability = probabilities
                         .iter()
                         .rev()
@@ -472,7 +566,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     }));
                 }
                 let is_final = final_audio.is_some();
-                if let Some(audio) = final_audio.or_else(|| segmenter.preview()) {
+                if let Some(audio) = final_audio.or_else(|| asr_jobs.preview(&mut segmenter)) {
                     // Drafts have a freshness budget. Finals can wait for the bounded queue to drain.
                     let audio_ms = samples_to_ms(audio.samples.len());
                     let budget =
@@ -480,7 +574,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     let (segment, speech_ms, cut) =
                         (audio.segment, audio.speech_ms, audio.cut.id());
                     let pending = enqueue(
-                        &asr_jobs,
+                        &asr_jobs.pending,
                         Job {
                             session: active_session,
                             segment: audio.segment,
@@ -522,6 +616,27 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
     })
 }
 
+fn vad_input<'a>(
+    frame: &[f32],
+    audible: bool,
+    recent_audio: &mut Vec<f32>,
+    vad_audio: &'a mut Vec<f32>,
+) -> (f32, Option<&'a [f32]>) {
+    recent_audio.extend_from_slice(frame);
+    // Each Silero call rebuilds its state from recent context, including skipped quiet frames.
+    if recent_audio.len() > FRAME * VAD_CONTEXT_FRAMES {
+        recent_audio.drain(..FRAME);
+    }
+    let gain = vad_gain(recent_audio);
+    if !audible {
+        // The energy gate already rejects this frame regardless of the model score.
+        return (gain, None);
+    }
+    vad_audio.clear();
+    vad_audio.extend(recent_audio.iter().map(|sample| sample * gain));
+    (gain, Some(vad_audio))
+}
+
 fn vad_gain(samples: &[f32]) -> f32 {
     // Lift quiet playback for VAD while preserving original PCM for recognition.
     let peak = samples
@@ -560,10 +675,46 @@ fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) -> usize {
     queue.len()
 }
 
+struct RecognitionQueue {
+    pending: Mutex<Queue<Job<AudioJob>>>,
+    active: AtomicBool,
+}
+
+impl RecognitionQueue {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(Queue::new(QUEUE_CAPACITY)),
+            active: AtomicBool::new(false),
+        }
+    }
+
+    fn preview(&self, segmenter: &mut Segmenter) -> Option<AudioJob> {
+        // Avoid copying the growing PCM or consuming the preview interval while ASR is busy.
+        let idle = self.pending.lock().unwrap().len() == 0 && !self.active.load(Relaxed);
+        if idle { segmenter.preview() } else { None }
+    }
+
+    fn pop(&self) -> Option<(Job<AudioJob>, ActiveRecognition<'_>)> {
+        let mut pending = self.pending.lock().unwrap();
+        let job = pending.pop()?;
+        // A dequeued job is already active when the producer next checks the queue.
+        self.active.store(true, Relaxed);
+        Some((job, ActiveRecognition(&self.active)))
+    }
+}
+
+struct ActiveRecognition<'a>(&'a AtomicBool);
+
+impl Drop for ActiveRecognition<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Relaxed);
+    }
+}
+
 fn recognize(
     mut engine: Asr,
     (worker, models, model, mut backend): (&Path, &Path, AsrModel, Backend),
-    jobs: &Mutex<Queue<Job<AudioJob>>>,
+    jobs: &RecognitionQueue,
     translation: &Mutex<Queue<Job<Text>>>,
     stop: &AtomicBool,
     session: &AtomicU64,
@@ -582,7 +733,7 @@ fn recognize(
         if let Some(ready) = continuation.take_ready(session.load(Relaxed), Instant::now()) {
             send_text(ready);
         }
-        let Some(mut job) = jobs.lock().unwrap().pop() else {
+        let Some((mut job, _active)) = jobs.pop() else {
             thread::sleep(TICK);
             continue;
         };
@@ -838,6 +989,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vad_quiet_frames_skip_inference_but_remain_in_the_next_input() {
+        let mut recent_audio = Vec::new();
+        let mut vad_audio = Vec::new();
+        let quiet = [0.0001; FRAME];
+        let (_, input) = vad_input(&quiet, false, &mut recent_audio, &mut vad_audio);
+        assert!(input.is_none());
+
+        let audible = [0.125; FRAME];
+        let (gain, input) = vad_input(&audible, true, &mut recent_audio, &mut vad_audio);
+        let input = input.unwrap();
+        assert_eq!(gain, 2.0);
+        assert_eq!(&input[..FRAME], &[0.0002; FRAME]);
+        assert_eq!(&input[FRAME..], &[0.25; FRAME]);
+    }
+
+    #[test]
     fn diagnostic_events_keep_kind_and_session_and_bound_text_by_character() {
         let text = "語".repeat(600);
         let trace = Trace {
@@ -859,6 +1026,40 @@ mod tests {
         assert_eq!(value["text"].as_str().unwrap().chars().count(), 512);
     }
     use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+
+    #[test]
+    fn draft_waits_for_pending_and_active_recognition_without_consuming_preview() {
+        let asr_jobs = RecognitionQueue::new();
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..9 {
+            assert!(segmenter.push(&[0.05; FRAME], true, now).is_none());
+        }
+        enqueue(
+            &asr_jobs.pending,
+            Job {
+                session: 1,
+                segment: 1,
+                revision: 0,
+                draft_deadline: None,
+                clock: Some(SegmentClock::new(1, 1, 500, now, now)),
+                data: AudioJob {
+                    segment: 1,
+                    speech_ms: 500,
+                    speech_start: now,
+                    speech_end: now,
+                    samples: Vec::new(),
+                    cut: core::Cut::Silence,
+                },
+            },
+        );
+        assert!(asr_jobs.preview(&mut segmenter).is_none());
+
+        let (_, active) = asr_jobs.pop().unwrap();
+        assert!(asr_jobs.preview(&mut segmenter).is_none());
+        drop(active);
+        assert_eq!(asr_jobs.preview(&mut segmenter).unwrap().speech_ms, 864);
+    }
 
     #[test]
     fn a_sixteen_segment_backlog_keeps_every_final_live_in_order() {
