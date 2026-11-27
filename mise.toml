@@ -27,7 +27,11 @@ description = "启动 Tauri 开发模式（Vite 热更新 + Rust 重编译）"
 run = "pnpm tauri dev"
 
 [tasks.build]
-description = "构建 sidecar 和 NSIS 安装包"
+description = "构建 Windows x64 NSIS 安装包和绿色版 ZIP"
 # 安装包要求 binaries 下已有 sidecar，因此先跑 PyInstaller 脚本再交给 Tauri。
 depends = ["sidecar"]
-run = "pnpm tauri build --config src-tauri/tauri.bundle.json"
+# 复用 Tauri 生成的 release 文件，两个产物使用同一次编译结果。
+run = [
+    "pnpm tauri build --config src-tauri/tauri.bundle.json",
+    "pwsh -NoProfile -File scripts/package-portable.ps1",
+]

@@ -6,11 +6,13 @@
 
 ```powershell
 pnpm install --frozen-lockfile
-pwsh -NoProfile -File scripts/build-sidecar.ps1
-pnpm tauri build --config src-tauri/tauri.bundle.json
+mise run build
 ```
 
-NSIS 安装程序位于 `src-tauri/target/release/bundle/nsis`。上述 Tauri 配置会将 Python 工作进程加入同一个 Windows x64 安装包，负责 Argos CPU 翻译并管理 Qwen3-ASR 和 Hy-MT2。
+一次构建生成两种 Windows x64 产物，均包含 Python 工作进程及其运行时。
+
+- 安装版位于 `src-tauri/target/release/bundle/nsis/AutoTranslate_<版本>_x64-setup.exe`。运行安装程序后打开应用。
+- 绿色版位于 `src-tauri/target/release/bundle/portable/AutoTranslate_<版本>_x64-portable.zip`。解压全部文件后运行 `auto-translate.exe`。程序目录自带所需的 Visual C++ 运行库，系统需已安装 Microsoft Edge WebView2 Runtime。设置和模型与安装版共用 `%USERPROFILE%\.config\auto-translate`。
 
 ## 本地调试
 
