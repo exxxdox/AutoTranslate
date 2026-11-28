@@ -406,7 +406,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     if (!(await lastSave || await saveSettings())) return
     modelFailures.delete(group)
     try {
-      await invoke('prepare_models', { group })
+      await invoke('prepare_models', { group, repair: modelInventory.get(group)?.ready === true })
     } catch {
       modelFailures.add(group)
     } finally {

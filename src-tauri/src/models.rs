@@ -176,7 +176,11 @@ pub(crate) async fn clean_unused_models(
 }
 
 #[tauri::command]
-pub(crate) async fn prepare_models(app: AppHandle, group: String) -> Result<String, &'static str> {
+pub(crate) async fn prepare_models(
+    app: AppHandle,
+    group: String,
+    repair: Option<bool>,
+) -> Result<String, &'static str> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Application>();
         let (path, model) = {
@@ -191,13 +195,18 @@ pub(crate) async fn prepare_models(app: AppHandle, group: String) -> Result<Stri
             )
         };
         let result = (|| {
-            let mut child = worker::command(&worker::path()?)
+            let mut command = worker::command(&worker::path()?);
+            command
                 .arg("--prepare-models")
                 .arg(&path)
                 .arg("--asr-model")
                 .arg(model.id())
                 .arg("--model-group")
-                .arg(&group)
+                .arg(&group);
+            if repair == Some(true) && group == "liveTranslation" {
+                command.arg("--repair");
+            }
+            let mut child = command
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())

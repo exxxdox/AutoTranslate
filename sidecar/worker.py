@@ -230,19 +230,23 @@ if __name__ == '__main__':
     parser.add_argument('--prepare-models', metavar='MODEL_ROOT', type=Path)
     parser.add_argument('--model-status', metavar='MODEL_ROOT', type=Path)
     parser.add_argument('--model-group', choices=MODEL_GROUPS)
+    parser.add_argument('--repair', action='store_true', help='reinstall extracted Argos language packs')
     parser.add_argument('--from-directory', metavar='MODEL_ARCHIVES', type=Path)
     parser.add_argument('--qwen-asr', metavar='MODEL_ROOT', type=Path)
     parser.add_argument('--smart-turn', metavar='MODEL_ROOT', type=Path)
     parser.add_argument('--asr-model', choices=('low', 'medium', 'high'))
     parser.add_argument('--acceleration', choices=('auto', 'cpu', 'gpu'))
     args = parser.parse_args()
+    if args.repair and not (args.prepare_models and args.model_group == 'liveTranslation'):
+        parser.error('--repair requires --prepare-models and --model-group liveTranslation')
     if args.model_status and not (args.packages_dir or args.prepare_models or args.qwen_asr or args.smart_turn
                                   or args.from_directory or args.acceleration or args.model_group):
         print(json.dumps(model_status(args.model_status, args.asr_model or 'low')))
     elif args.prepare_models and not (args.packages_dir or args.qwen_asr or args.smart_turn
                                       or args.acceleration or args.model_status):
         try:
-            install_models(args.prepare_models, args.from_directory, asr_model=args.asr_model, group=args.model_group)
+            install_models(args.prepare_models, args.from_directory, asr_model=args.asr_model,
+                           group=args.model_group, repair=args.repair)
         except (OSError, ValueError, HTTPException) as error:
             sys.exit(str(error))
     elif args.qwen_asr and not (args.packages_dir or args.prepare_models or args.smart_turn or args.from_directory

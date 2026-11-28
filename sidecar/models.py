@@ -175,7 +175,7 @@ def model_status(destination, asr_model='low', manifest=None):
     return result
 
 
-def install_models(destination, source_directory=None, manifest=None, *, asr_model=None, group=None):
+def install_models(destination, source_directory=None, manifest=None, *, asr_model=None, group=None, repair=False):
     if manifest is None:
         manifest = read_manifest()
     if asr_model is None:
@@ -192,7 +192,8 @@ def install_models(destination, source_directory=None, manifest=None, *, asr_mod
         route = entry.get('route')
         installed = installed_path(destination, entry)
         if route:
-            if has_verified_package(installed, expected):
+            # The archive marker cannot attest to the current extracted files.
+            if not repair and has_verified_package(installed, expected):
                 continue
         elif installed.is_file() and checksum(installed) == expected:
             continue

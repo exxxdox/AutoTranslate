@@ -203,6 +203,21 @@ class ModelInstallTest(unittest.TestCase):
                     if item['id'] == 'liveTranslation')
         self.assertTrue(live['ready'])
 
+    def test_repair_replaces_damaged_argos_model_even_with_an_install_marker(self):
+        archive = self.source / 'package.argosmodel'
+        with ZipFile(archive, 'w') as package:
+            package.writestr('translate-en_zh/metadata.json', json.dumps({'from_code': 'en', 'to_code': 'zh'}))
+            package.writestr('translate-en_zh/model/model.bin', b'weights')
+            package.writestr('translate-en_zh/sentencepiece.model', b'tokenizer')
+        manifest = self.manifest(archive, route=['en', 'zh'])
+        install_models(self.destination, self.source, manifest)
+        installed = self.destination / 'argos/translate-en_zh/model/model.bin'
+        installed.write_bytes(b'damaged')
+
+        install_models(self.destination, self.source, manifest, group='liveTranslation', repair=True)
+
+        self.assertEqual(installed.read_bytes(), b'weights')
+
     def test_rejects_zip_path_escape(self):
         archive = self.source / 'package.argosmodel'
         with ZipFile(archive, 'w') as package:
