@@ -909,6 +909,30 @@ fn detect_language(
     }
 }
 
+fn release_recognition_timers(
+    continuation: &mut JapaneseContinuation,
+    language_route: &mut LanguageRoute<Job<Text>>,
+    (session, now, release_route): (u64, Instant, bool),
+    last_detection: &mut Option<(u64, String)>,
+    output: &mpsc::Sender<Output>,
+    send_text: &mut impl FnMut(Job<Text>),
+) {
+    // Both timers must advance even while the next ASR request is waiting for its first token.
+    if let Some(ready) = continuation.take_ready(session, now) {
+        send_text(ready);
+    }
+    language_route.reset(session);
+    let ready = if release_route {
+        language_route.release()
+    } else {
+        language_route.expire(now)
+    };
+    for job in ready {
+        detect_language(last_detection, job.session, &job.data.language, output);
+        send_text(job);
+    }
+}
+
 fn recognize(
     mut engine: Asr,
     (worker, models, model, mut backend): (&Path, &Path, AsrModel, Backend),
@@ -936,19 +960,14 @@ fn recognize(
             let (_, dropped) = enqueue(translation, job);
             translation_drops.fetch_add(usize::from(dropped), Relaxed);
         };
-        if let Some(ready) = continuation.take_ready(session.load(Relaxed), Instant::now()) {
-            send_text(ready);
-        }
-        language_route.reset(session.load(Relaxed));
-        for ready in language_route.expire(Instant::now()) {
-            detect_language(
-                &mut last_detection,
-                ready.session,
-                &ready.data.language,
-                &output,
-            );
-            send_text(ready);
-        }
+        release_recognition_timers(
+            &mut continuation,
+            &mut language_route,
+            (session.load(Relaxed), Instant::now(), false),
+            &mut last_detection,
+            &output,
+            &mut send_text,
+        );
         let Some((mut job, _active)) = jobs.pop() else {
             thread::sleep(TICK);
             continue;
@@ -984,22 +1003,18 @@ fn recognize(
         };
         report("working", None, None, None);
         let mut publish = |result: Option<Recognition>, settled: bool| {
-            // Flush the timer even when the next ASR window is still decoding.
-            language_route.reset(session.load(Relaxed));
-            let timed_out = if result.is_none() && settled {
-                language_route.release()
-            } else {
-                language_route.expire(Instant::now())
-            };
-            for ready in timed_out {
-                detect_language(
-                    &mut last_detection,
-                    ready.session,
-                    &ready.data.language,
-                    &output,
-                );
-                send_text(ready);
-            }
+            release_recognition_timers(
+                &mut continuation,
+                &mut language_route,
+                (
+                    session.load(Relaxed),
+                    Instant::now(),
+                    result.is_none() && settled,
+                ),
+                &mut last_detection,
+                &output,
+                &mut send_text,
+            );
             let Some(result) = result else { return };
             if !job.live(session) {
                 return;
@@ -1527,6 +1542,35 @@ mod tests {
         recovery.succeeded();
         assert!(recovery.restart(TranslationError::Worker, final_job, started));
         assert!(recovery.without_vulkan);
+    }
+
+    #[test]
+    fn a_silent_decode_still_releases_a_japanese_final_on_deadline() {
+        let now = Instant::now();
+        let mut continuation = JapaneseContinuation::default();
+        let mut language_route = LanguageRoute::default();
+        let (output, _) = mpsc::channel();
+        let mut last_detection = None;
+        let mut ready = Vec::new();
+        continuation.accept(
+            final_text_job(1, 1, "ja", "準備が必要なので。", now),
+            true,
+            (now, now),
+            now,
+            |_| panic!("Wait for the possible continuation"),
+        );
+        for elapsed in [Duration::from_secs(3), Duration::from_secs(4)] {
+            release_recognition_timers(
+                &mut continuation,
+                &mut language_route,
+                (1, now + elapsed, false),
+                &mut last_detection,
+                &output,
+                &mut |job| ready.push(job),
+            );
+            assert_eq!(ready.len(), usize::from(elapsed.as_secs() == 4));
+        }
+        assert_eq!(ready[0].data.value, "準備が必要なので。");
     }
 
     fn final_text_job(
