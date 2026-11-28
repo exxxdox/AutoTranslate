@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
@@ -40,13 +40,30 @@ fn system_language_is_chinese() -> bool {
     unsafe { GetUserDefaultUILanguage() & 0x3ff == 0x04 }
 }
 
-fn cpu_percent(previous: (u64, Instant), current: u64, now: Instant, cores: f64) -> f32 {
+type CpuTicks = HashMap<(u32, u64), u64>;
+
+fn cpu_percent(
+    previous: (&CpuTicks, Instant),
+    current: &CpuTicks,
+    now: Instant,
+    cores: f64,
+) -> f32 {
     let elapsed = now.saturating_duration_since(previous.1).as_secs_f64();
     if elapsed <= 0.0 || cores <= 0.0 {
         return 0.0;
     }
     // GetProcessTimes reports 100 ns ticks; normalize against wall time and core count.
-    let used = current.saturating_sub(previous.0) as f64 / 10_000_000.0;
+    // Only matching process lifetimes contribute; an exiting worker cannot erase others' work.
+    let used_ticks: u64 = current
+        .iter()
+        .filter_map(|(process, &ticks)| {
+            previous
+                .0
+                .get(process)
+                .map(|&before| ticks.saturating_sub(before))
+        })
+        .sum();
+    let used = used_ticks as f64 / 10_000_000.0;
     (used / elapsed / cores * 100.0).clamp(0.0, 100.0) as f32
 }
 
@@ -68,9 +85,8 @@ fn with_process<T>(
     }
 }
 
-fn cpu_ticks(tree: &HashSet<u32>) -> Option<u64> {
-    let mut total = 0;
-    let mut measured = false;
+fn cpu_ticks(tree: &HashSet<u32>) -> Option<CpuTicks> {
+    let mut samples = CpuTicks::with_capacity(tree.len());
     for &pid in tree {
         let ticks = with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |handle| {
             let mut creation = FILETIME::default();
@@ -80,14 +96,13 @@ fn cpu_ticks(tree: &HashSet<u32>) -> Option<u64> {
             // SAFETY: every out-pointer is a valid FILETIME owned by this frame.
             unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
                 .is_ok()
-                .then(|| ticks(kernel) + ticks(user))
+                .then(|| (ticks(creation), ticks(kernel) + ticks(user)))
         });
-        if let Some(ticks) = ticks {
-            total += ticks;
-            measured = true;
+        if let Some((creation, total)) = ticks {
+            samples.insert((pid, creation), total);
         }
     }
-    measured.then_some(total)
+    (!samples.is_empty()).then_some(samples)
 }
 
 fn memory_mb(tree: &HashSet<u32>) -> u64 {
@@ -156,7 +171,7 @@ fn process_tree(root: u32) -> HashSet<u32> {
 struct Sampler {
     query: Option<PDH_HQUERY>,
     counter: Option<PDH_HCOUNTER>,
-    previous_cpu: Option<(u64, Instant)>,
+    previous_cpu: Option<(CpuTicks, Instant)>,
     cores: f64,
 }
 
@@ -233,13 +248,15 @@ impl Sampler {
     fn sample(&mut self) -> Usage {
         let tree = process_tree(std::process::id());
         let now = Instant::now();
-        let cpu_percent = match cpu_ticks(&tree) {
-            Some(current) => self
-                .previous_cpu
-                .replace((current, now))
-                .map(|previous| cpu_percent(previous, current, now, self.cores)),
-            None => None,
-        };
+        let current_cpu = cpu_ticks(&tree);
+        let cpu_percent = self.previous_cpu.as_ref().zip(current_cpu.as_ref()).map(
+            |((previous, measured_at), current)| {
+                cpu_percent((previous, *measured_at), current, now, self.cores)
+            },
+        );
+        if let Some(current) = current_cpu {
+            self.previous_cpu = Some((current, now));
+        }
         Usage {
             memory_mb: memory_mb(&tree),
             vram_mb: self.vram_mb(&tree),
@@ -267,8 +284,34 @@ mod tests {
         let start = Instant::now();
         let now = start + Duration::from_secs(1);
         // One second of CPU time over one second on four cores is a quarter of the machine.
-        assert_eq!(cpu_percent((0, start), 10_000_000, now, 4.0), 25.0);
-        assert_eq!(cpu_percent((5, start), 5, now, 4.0), 0.0);
+        let previous = CpuTicks::from([((1, 10), 5)]);
+        let current = CpuTicks::from([((1, 10), 10_000_005)]);
+        assert_eq!(cpu_percent((&previous, start), &current, now, 4.0), 25.0);
+        assert_eq!(cpu_percent((&previous, start), &previous, now, 4.0), 0.0);
+    }
+
+    #[test]
+    fn departing_workers_and_reused_pids_do_not_skew_cpu_deltas() {
+        let start = Instant::now();
+        let previous = [
+            ((1, 10), 5_000_000),
+            ((2, 20), 20_000_000),
+            ((3, 30), 40_000_000),
+        ]
+        .into_iter()
+        .collect();
+        let current = [((1, 10), 10_000_000), ((3, 31), 3_000_000)]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            cpu_percent(
+                (&previous, start),
+                &current,
+                start + Duration::from_secs(1),
+                1.0
+            ),
+            50.0
+        );
     }
 
     #[test]
