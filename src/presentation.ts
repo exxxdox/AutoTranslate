@@ -11,6 +11,26 @@ export type SubtitleRoll = { latest: Subtitle; visible: readonly Subtitle[] }
 
 const MAX_VISIBLE_SUBTITLES = 3
 const MAX_BACKLOG_SUBTITLES = 6
+const sentenceSegmenter = new Intl.Segmenter('zh-CN', { granularity: 'sentence' })
+
+export function subtitleLines(subtitle: Subtitle): string[] {
+  if (subtitle.stage === 'draft') return [subtitle.text]
+  if (subtitle.stage === 'clear') return []
+  // Sentence breaks belong to the translated text. The entire recognition window still reaches MT as context.
+  const lines: string[] = []
+  for (const item of sentenceSegmenter.segment(subtitle.text)) {
+    const line = item.segment.trim()
+    if (!line) continue
+    const previous = lines.at(-1)
+    // Keep a short speaker tag with its preceding quote.
+    if (previous && /[」』”’"]$/u.test(previous) && /^(?:[他她我你您](?:们)?)(?:说道|问道|回答|说|问|答|喊|道)[，。！？,.!?]?$/u.test(line)) {
+      lines[lines.length - 1] = previous + line
+    } else {
+      lines.push(line)
+    }
+  }
+  return lines
+}
 
 export function nextSubtitle(current: Subtitle, incoming: Subtitle): Subtitle {
   // Older preview messages have no revision ordering and cannot overwrite streamed text.

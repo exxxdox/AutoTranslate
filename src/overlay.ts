@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { defaults, setSubtitleStyle, type Settings } from './state'
-import { rollSubtitles, type Subtitle, type SubtitleRoll } from './presentation'
+import { rollSubtitles, subtitleLines, type Subtitle, type SubtitleRoll } from './presentation'
 
 export async function renderOverlay(root: HTMLElement, desktop: boolean) {
   document.documentElement.lang = 'zh-CN'
@@ -13,16 +13,16 @@ export async function renderOverlay(root: HTMLElement, desktop: boolean) {
   if (!desktop) return
 
   let current: SubtitleRoll = { latest: { text: '', stage: 'clear', session: -1, segment: -1 }, visible: [] }
-  const rows = new Map<string, HTMLParagraphElement>()
+  const rows = new Map<string, HTMLDivElement>()
   const allowMotion = matchMedia('(prefers-reduced-motion: no-preference)')
   let receivedSettings = false
   function applySubtitle(subtitleUpdate: Subtitle) {
     const next = rollSubtitles(current, subtitleUpdate)
     if (next === current) return
 
-    const visible = new Map(next.visible.map(line => [`${line.session}:${line.segment}`, line.text]))
+    const visible = new Map(next.visible.map(line => [`${line.session}:${line.segment}`, line]))
     const addsRow = Array.from(visible.keys()).some(key => !rows.has(key))
-    const positions = new Map<HTMLParagraphElement, number>()
+    const positions = new Map<HTMLDivElement, number>()
     if (allowMotion.matches && addsRow) {
       for (const row of rows.values()) positions.set(row, row.getBoundingClientRect().top)
     }
@@ -31,19 +31,23 @@ export async function renderOverlay(root: HTMLElement, desktop: boolean) {
       row.remove()
       rows.delete(key)
     }
-    for (const [key, text] of visible) {
-      const existing = rows.get(key)
-      if (existing) {
-        // A revision replaces text in the same row without restarting its entry animation.
-        const content = existing.firstChild!
-        if (content.nodeValue !== text) content.nodeValue = text
-        continue
+    for (const [key, subtitle] of visible) {
+      let group = rows.get(key)
+      if (!group) {
+        group = document.createElement('div')
+        group.className = 'overlay-segment'
+        rows.set(key, group)
+        list.append(group)
       }
-      const row = document.createElement('p')
-      row.className = 'subtitle-surface overlay-text'
-      row.append(document.createTextNode(text))
-      rows.set(key, row)
-      list.append(row)
+      const lines = subtitleLines(subtitle)
+      if (lines.length === group.children.length && lines.every((text, index) => group!.children[index].textContent === text)) continue
+      // Replace the sentences atomically while preserving the recognition window's revision and position.
+      group.replaceChildren(...lines.map(text => {
+        const row = document.createElement('p')
+        row.className = 'subtitle-surface overlay-text'
+        row.textContent = text
+        return row
+      }))
     }
 
     if (allowMotion.matches && addsRow) {

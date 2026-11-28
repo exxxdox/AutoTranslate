@@ -438,3 +438,11 @@ body[data-view='overlay'] #app {
   width: max-content;
   max-width: 100%;
 }
+
+.overlay-segment {
+  display: grid;
+  justify-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+  max-width: 100%;
+}
