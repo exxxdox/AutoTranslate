@@ -4,10 +4,10 @@ import threading
 import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from hy_mt import DraftCancellation, TranslationCancelled
-from worker import SUPPORTED_LANGUAGES, check_ready, make_translator, serve, translate_subtitle
+from worker import SUPPORTED_LANGUAGES, check_ready, make_translator, serve
 
 
 class WorkerTest(unittest.TestCase):
@@ -23,9 +23,11 @@ class WorkerTest(unittest.TestCase):
             calls.append((text, source, target))
             return 'Hello' if target == 'en' else '妳好'
 
+        scope = self.enterContext(ExitStack())
+        router = make_translator(Path('.'), 'cpu', translate, lambda text: text.replace('妳', '你'), scope)
         for language, text in [('ja', 'こんにちは'), ('ko', '안녕하세요'), ('de', 'Guten Tag'), ('th', 'สวัสดี')]:
             calls.clear()
-            self.assertEqual(translate_subtitle(language, text, translate, lambda text: text.replace('妳', '你')), '你好')
+            self.assertEqual(router(language, text, False, lambda _: None, DraftCancellation()), '你好')
             self.assertEqual(calls, [(text, language, 'en'), ('Hello', 'en', 'zh')])
 
     def test_english_translates_directly(self):
@@ -35,35 +37,43 @@ class WorkerTest(unittest.TestCase):
             calls.append((text, source, target))
             return '你好'
 
-        self.assertEqual(translate_subtitle('en', 'Hello', translate, str), '你好')
+        scope = self.enterContext(ExitStack())
+        router = make_translator(Path('.'), 'cpu', translate, str, scope)
+        self.assertEqual(router('en', 'Hello', False, lambda _: None, DraftCancellation()), '你好')
         self.assertEqual(calls, [('Hello', 'en', 'zh')])
 
     def test_chinese_and_cantonese_use_only_the_simplifier(self):
+        scope = self.enterContext(ExitStack())
+        router = make_translator(Path('.'), 'cpu', None, lambda _: '测试', scope)
         for language in ('zh', 'yue'):
-            self.assertEqual(translate_subtitle(language, '測試', None, lambda _: '测试'), '测试')
+            self.assertEqual(router(language, '測試', False, lambda _: None, DraftCancellation()), '测试')
 
     def test_final_translation_uses_direct_model_for_each_supported_foreign_language(self):
         calls = []
 
-        def direct(text):
+        def direct(_server, text):
             calls.append(text)
             return '別交出去'
 
         def draft(*_):
             self.fail('Final text must never go through the Argos pivot')
 
-        for language in SUPPORTED_LANGUAGES - {'zh', 'yue'}:
-            with self.subTest(language=language):
-                self.assertEqual(translate_subtitle(language, language, draft, lambda text: text.replace('別', '别'),
-                                                   direct=direct), '别交出去')
-        for language in ('zh', 'yue'):
-            self.assertEqual(translate_subtitle(language, '測試', draft, lambda _: '测试', direct=direct), '测试')
+        with ExitStack() as scope, patch('worker.start_translation', return_value=nullcontext('cpu')), \
+                patch('worker.translate_direct', side_effect=direct):
+            router = make_translator(Path('.'), 'cpu', draft, lambda text: text.replace('別', '别'), scope)
+            for language in SUPPORTED_LANGUAGES - {'zh', 'yue'}:
+                with self.subTest(language=language):
+                    self.assertEqual(router(language, language, True, lambda _: None, DraftCancellation()), '别交出去')
+            for language in ('zh', 'yue'):
+                self.assertEqual(router(language, '測試', True, lambda _: None, DraftCancellation()), '測試')
         self.assertCountEqual(calls, SUPPORTED_LANGUAGES - {'zh', 'yue'})
 
     def test_unsupported_languages_are_rejected_before_translation(self):
+        scope = self.enterContext(ExitStack())
+        router = make_translator(Path('.'), 'cpu', None, str, scope)
         for language in ('id', 'tr', 'fil', 'mk', 'xx'):
             with self.assertRaises(LookupError) as raised:
-                translate_subtitle(language, 'text', None, str)
+                router(language, 'text', False, lambda _: None, DraftCancellation())
             self.assertEqual(raised.exception.args, ('unsupported_language',))
 
     def test_readiness_needs_only_the_english_to_chinese_hub(self):
@@ -77,14 +87,12 @@ class WorkerTest(unittest.TestCase):
                                '{"id":4,"language":"ja","text":"こんばんは"}\n')
         outgoing = io.StringIO()
 
-        def translate(language, text, final, _progress, _cancel):
-            self.assertFalse(final)
-            return translate_subtitle(language, text, lambda *_: '晚上好', str)
-
-        serve(incoming, outgoing, translate)
-        invalid, unsupported, valid = map(json.loads, outgoing.getvalue().splitlines())
+        with ExitStack() as scope:
+            serve(incoming, outgoing, make_translator(Path('.'), 'cpu', lambda *_: '晚上好', str, scope))
+        invalid, unsupported, progress, valid = map(json.loads, outgoing.getvalue().splitlines())
         self.assertEqual(invalid, {'id': None, 'error': 'invalid_request'})
         self.assertEqual(unsupported, {'id': 3, 'error': 'unsupported_language'})
+        self.assertEqual(progress, {'id': 4, 'state': 'working', 'route': 'argos'})
         self.assertEqual(valid, {'id': 4, 'text': '晚上好'})
 
     def test_request_routes_only_explicit_boolean_finals_to_the_direct_model(self):
@@ -143,6 +151,34 @@ class WorkerTest(unittest.TestCase):
             {'id': 4, 'state': 'working', 'route': 'hyMt'}, {'id': 4, 'text': '定稿'},
         ])
         self.assertEqual([call.args[1] for call in start.call_args_list], ['gpu', 'cpu'])
+
+    def test_gpu_final_retries_a_server_error_on_cpu(self):
+        gpu_error = io.BytesIO()
+        gpu_error.status = 500
+        cpu_result = io.BytesIO(b'{"choices":[{"message":{"content":"CPU final"},"finish_reason":"stop"}]}')
+        cpu_result.status = 200
+        connection = MagicMock()
+        connection.getresponse.side_effect = [gpu_error, cpu_result]
+
+        routes = []
+        with ExitStack() as scope, \
+                patch('worker.start_translation', side_effect=lambda _, backend, **kw: nullcontext((1234, backend))), \
+                patch('hy_mt.http.client.HTTPConnection', return_value=connection):
+            router = make_translator(Path('.'), 'gpu', None, str, scope)
+            self.assertEqual(router('en', 'final', True, lambda route, **kw: routes.append(route), DraftCancellation()),
+                             'CPU final')
+        self.assertEqual(routes, ['hyMtVulkan', 'hyMtVulkan', 'hyMt'])
+
+    def test_gpu_session_without_vulkan_uses_argos_drafts_and_cpu_finals(self):
+        routes = []
+        with ExitStack() as scope, \
+                patch('worker.start_translation', side_effect=lambda _, backend, **kw: nullcontext(backend)) as start, \
+                patch('worker.translate_direct', return_value='CPU final'):
+            router = make_translator(Path('.'), 'gpu', lambda *_: 'Argos draft', str, scope, disable_vulkan=True)
+            self.assertEqual(router('en', 'draft', False, routes.append, DraftCancellation()), 'Argos draft')
+            self.assertEqual(router('en', 'final', True, routes.append, DraftCancellation()), 'CPU final')
+        self.assertEqual(routes, ['argos', 'hyMt'])
+        self.assertEqual([call.args[1] for call in start.call_args_list], ['cpu'])
 
     def test_explicit_gpu_draft_cancellation_is_acknowledged_before_next_request(self):
         ready = threading.Event()

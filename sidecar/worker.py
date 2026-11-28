@@ -20,19 +20,6 @@ HUB = ('en', 'zh')
 MAX_SUBTITLE_LENGTH = 4096
 
 
-def translate_subtitle(language, text, translate, simplify, *, direct=None):
-    if language not in SUPPORTED_LANGUAGES:
-        raise LookupError('unsupported_language')
-    # Chinese transcripts, including Cantonese, only need traditional-to-simplified conversion.
-    if language in ('zh', 'yue'):
-        return simplify(text)
-    if direct is not None:
-        return simplify(direct(text))
-    if language != 'en':
-        text = translate(text, language, 'en')
-    return simplify(translate(text, 'en', 'zh'))
-
-
 def check_ready(routes):
     # Only the hub is required at startup so a partially downloaded language still translates.
     if HUB not in routes:
@@ -117,16 +104,17 @@ def serve(incoming, outgoing, translate, check_ready=lambda: None):
         reply(request_id, **result)
 
 
-def make_translator(model_root, acceleration, translate_route, simplify, scope):
+def make_translator(model_root, acceleration, translate_route, simplify, scope, *, disable_vulkan=False):
     server = None
     backend = None
-    gpu_available = acceleration == 'gpu'
+    # Auto leaves VRAM for ASR and the captured application.
+    gpu_available = acceleration == 'gpu' and not disable_vulkan
 
     def open_server(preference):
         nonlocal server, backend
         if backend != preference:
             scope.close()
-            server = scope.enter_context(start_translation(model_root, preference, gpu_only=preference == 'gpu'))
+            server = scope.enter_context(start_translation(model_root, preference))
             backend = preference
         return server
 
@@ -177,12 +165,14 @@ def make_translator(model_root, acceleration, translate_route, simplify, scope):
                 scope.close()
                 raise
         progress('argos')
-        return translate_subtitle(language, text, translate_route, simplify)
+        if language != 'en':
+            text = translate_route(text, language, 'en')
+        return simplify(translate_route(text, 'en', 'zh'))
 
     return translate
 
 
-def main(packages_dir, acceleration):
+def main(packages_dir, acceleration, *, disable_vulkan=False):
     packages_dir = Path(packages_dir).resolve()
     runtime_dir = packages_dir.parent / 'argos-runtime'
     # Keep Argos isolated from globally installed packages and settings and force offline inference.
@@ -220,7 +210,8 @@ def main(packages_dir, acceleration):
             return translate(text, source, target)
 
         serve(sys.stdin, outgoing,
-              make_translator(packages_dir.parent, acceleration, translate_route, simplify, scope),
+              make_translator(packages_dir.parent, acceleration, translate_route, simplify, scope,
+                              disable_vulkan=disable_vulkan),
               lambda: check_ready(routes) if acceleration != 'gpu' else None)
 
 
@@ -236,7 +227,10 @@ if __name__ == '__main__':
     parser.add_argument('--smart-turn', metavar='MODEL_ROOT', type=Path)
     parser.add_argument('--asr-model', choices=('low', 'medium', 'high'))
     parser.add_argument('--acceleration', choices=('auto', 'cpu', 'gpu'))
+    parser.add_argument('--disable-vulkan-translation', action='store_true')
     args = parser.parse_args()
+    if args.disable_vulkan_translation and not args.packages_dir:
+        parser.error('--disable-vulkan-translation requires translation mode')
     if args.repair and not (args.prepare_models and args.model_group == 'liveTranslation'):
         parser.error('--repair requires --prepare-models and --model-group liveTranslation')
     if args.model_status and not (args.packages_dir or args.prepare_models or args.qwen_asr or args.smart_turn
@@ -265,6 +259,6 @@ if __name__ == '__main__':
         run_smart_turn(args.smart_turn, sys.stdin, sys.stdout)
     elif args.packages_dir and not (args.prepare_models or args.qwen_asr or args.smart_turn or args.from_directory
                                     or args.asr_model or args.model_status or args.model_group):
-        main(args.packages_dir, args.acceleration or 'auto')
+        main(args.packages_dir, args.acceleration or 'auto', disable_vulkan=args.disable_vulkan_translation)
     else:
         parser.error('Provide the local Argos packages directory, --prepare-models, --qwen-asr, or --smart-turn')

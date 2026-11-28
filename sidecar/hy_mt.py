@@ -48,7 +48,7 @@ class DraftCancellation:
 
 
 @contextlib.contextmanager
-def start_translation(root, acceleration, *, gpu_only=False):
+def start_translation(root, backend):
     manifest = read_manifest()
     model = next(entry for entry in manifest if entry.get('role') == 'translation')
     weights = root / model['file']
@@ -59,28 +59,18 @@ def start_translation(root, acceleration, *, gpu_only=False):
     if not verified:
         raise LookupError('missing_models')
 
-    runtimes = {entry['runtime']: entry for entry in manifest if 'runtime' in entry}
-    # Auto leaves VRAM for ASR and the captured application.
-    candidates = ('gpu', 'cpu') if acceleration == 'gpu' else ('cpu',)
-    if gpu_only:
-        candidates = ('gpu',)
-    for backend in candidates:
-        entry = runtimes[backend]
-        archive = root / entry['file']
-        if not archive.is_file():
-            continue
-        with contextlib.ExitStack() as scope:
-            try:
-                directory = scope.enter_context(runtime_directory())
-                executable = extract_runtime(archive, directory, entry['sha256'])
-                server = scope.enter_context(start_server(executable, weights, backend=backend))
-            except (OSError, ValueError, BadZipFile):
-                if backend == 'gpu':
-                    continue
-                raise
+    runtime = next(entry for entry in manifest if entry.get('runtime') == backend)
+    archive = root / runtime['file']
+    if not archive.is_file():
+        raise LookupError('missing_models')
+    with runtime_directory() as directory:
+        try:
+            executable = extract_runtime(archive, directory, runtime['sha256'])
+        except (ValueError, BadZipFile) as error:
+            # A damaged runtime needs backend fallback, like a failed server launch.
+            raise OSError('Invalid translation runtime') from error
+        with start_server(executable, weights, backend=backend) as server:
             yield server
-            return
-    raise LookupError('missing_models')
 
 
 def translation_body(text, *, stream):
@@ -105,6 +95,9 @@ def translate_direct(server, text):
             'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
         })
         with connection.getresponse() as response:
+            if response.status >= 500:
+                # A healthy next backend can handle a request that failed on this server.
+                raise OSError('Translation server failed')
             if response.status != 200:
                 raise ValueError('Translation request failed')
             choice, *_ = json.load(response)['choices']

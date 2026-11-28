@@ -55,10 +55,32 @@ impl Translator {
         acceleration: Acceleration,
         stop: &AtomicBool,
     ) -> Result<Self, TranslationError> {
+        Self::start_worker(executable, model_dir, acceleration, false, stop)
+    }
+
+    pub fn start_without_vulkan(
+        executable: &Path,
+        model_dir: &Path,
+        acceleration: Acceleration,
+        stop: &AtomicBool,
+    ) -> Result<Self, TranslationError> {
+        Self::start_worker(executable, model_dir, acceleration, true, stop)
+    }
+
+    fn start_worker(
+        executable: &Path,
+        model_dir: &Path,
+        acceleration: Acceleration,
+        disable_vulkan: bool,
+        stop: &AtomicBool,
+    ) -> Result<Self, TranslationError> {
         let mut command = worker::command(executable);
         command
             .arg(model_dir.join("argos"))
             .args(["--acceleration", acceleration.id()]);
+        if disable_vulkan {
+            command.arg("--disable-vulkan-translation");
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -93,7 +115,7 @@ impl Translator {
             process,
             output,
             id: 0,
-            vulkan: acceleration == Acceleration::Gpu,
+            vulkan: acceleration == Acceleration::Gpu && !disable_vulkan,
             direct_ready: false,
         };
         let id = worker.send("", "", false)?;

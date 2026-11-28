@@ -192,7 +192,6 @@ enum Output {
     },
     Warning(&'static str),
     CpuFallback,
-    Restart,
     Failed(&'static str),
     Trace(Trace),
 }
@@ -411,7 +410,6 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                         acceleration_warning = Some("gpu_fallback");
                         emit(Event::Running(backend, acceleration_warning));
                     }
-                    Output::Restart => reset = true,
                     Output::Failed(code) => {
                         result = Err(code);
                         break;
@@ -1218,6 +1216,45 @@ fn recognize(
     }
 }
 
+#[derive(Default)]
+struct TranslationRecovery {
+    retry: Option<(Job<Text>, Instant)>,
+    retrying: bool,
+    restarted: bool,
+    without_vulkan: bool,
+}
+
+impl TranslationRecovery {
+    fn next(
+        &mut self,
+        jobs: &mut Queue<Job<Text>>,
+        last_vulkan_draft: Option<(u64, Instant)>,
+        now: Instant,
+    ) -> Option<(Job<Text>, Instant)> {
+        // Keep a failed final ahead of every newly queued result and preserve its timing.
+        self.retrying = self.retry.is_some();
+        self.retry
+            .take()
+            .or_else(|| next_translation(jobs, last_vulkan_draft, now).map(|job| (job, now)))
+    }
+
+    fn restart(&mut self, error: TranslationError, job: Job<Text>, started: Instant) -> bool {
+        let finalized = job.clock.is_some();
+        match error {
+            TranslationError::CancelTimeout if !self.without_vulkan => self.without_vulkan = true,
+            TranslationError::Worker if !self.retrying && (finalized || !self.restarted) => {}
+            _ => return false,
+        }
+        self.retry = finalized.then_some((job, started));
+        self.restarted = true;
+        true
+    }
+
+    fn succeeded(&mut self) {
+        self.restarted = false;
+    }
+}
+
 fn translate(
     mut translator: Translator,
     (worker, model_dir, acceleration): (&Path, &Path, Acceleration),
@@ -1226,11 +1263,11 @@ fn translate(
     session: &AtomicU64,
     output: mpsc::Sender<Output>,
 ) {
-    let mut restarted = false;
+    let mut recovery = TranslationRecovery::default();
     let mut last_vulkan_draft = None;
     while !stop.load(Relaxed) {
-        let job = next_translation(&mut jobs.lock().unwrap(), last_vulkan_draft, Instant::now());
-        let Some(mut job) = job else {
+        let job = recovery.next(&mut jobs.lock().unwrap(), last_vulkan_draft, Instant::now());
+        let Some((mut job, started)) = job else {
             thread::sleep(TICK);
             continue;
         };
@@ -1304,40 +1341,41 @@ fn translate(
                 Err(_) => report(route, "error", elapsed, None),
             }
         }
-        if let Some(clock) = &mut job.clock {
-            clock.translated(translation_start, Instant::now());
-        }
         match translated {
-            Ok(text) if !text.trim().is_empty() && job.live(session) => {
+            Ok(text) => {
+                recovery.succeeded();
+                if text.trim().is_empty() || !job.live(session) {
+                    continue;
+                }
+                if let Some(clock) = &mut job.clock {
+                    clock.translated(started, Instant::now());
+                }
                 let _ = output.send(Output::Warning(""));
                 let _ = output.send(Output::Text(job.with_data(text)));
-                restarted = false;
             }
-            Ok(_) => {}
             Err(TranslationError::Cancelled) => {}
-            Err(error @ (TranslationError::Worker | TranslationError::CancelTimeout))
-                if !restarted =>
-            {
-                // Keep queued finals when recycling a worker that did not acknowledge draft cancellation.
-                if matches!(error, TranslationError::Worker) {
-                    let _ = output.send(Output::Restart);
+            Err(error @ (TranslationError::Worker | TranslationError::CancelTimeout)) => {
+                if !recovery.restart(error, job, started) {
+                    let _ = output.send(Output::Failed("translator_unavailable"));
+                    break;
                 }
+                // A failed translator cannot invalidate capture and recognition state.
                 drop(translator);
-                match Translator::start(worker, model_dir, acceleration, stop) {
+                let replacement = if recovery.without_vulkan {
+                    Translator::start_without_vulkan(worker, model_dir, acceleration, stop)
+                } else {
+                    Translator::start(worker, model_dir, acceleration, stop)
+                };
+                match replacement {
                     Ok(replacement) => {
                         translator = replacement;
                         last_vulkan_draft = None;
-                        restarted = true;
                     }
                     Err(error) => {
                         let _ = output.send(Output::Failed(translation_status(error)));
                         break;
                     }
                 }
-            }
-            Err(TranslationError::Worker | TranslationError::CancelTimeout) => {
-                let _ = output.send(Output::Failed("translator_unavailable"));
-                break;
             }
             Err(error) => {
                 let _ = output.send(Output::Warning(translation_status(error)));
@@ -1450,6 +1488,65 @@ mod tests {
         );
         assert_eq!(discard_pending(&jobs), 1);
         assert_eq!(discard_pending(&jobs), 0);
+    }
+
+    #[test]
+    fn worker_restart_retries_the_failed_final_before_the_pending_queue() {
+        let now = Instant::now();
+        let failed = final_text_job(1, 4, "en", "First", now);
+        let mut queued = Queue::new(4);
+        queued.push_final(final_text_job(1, 5, "en", "Second", now), |_| false);
+        let mut recovery = TranslationRecovery::default();
+        assert!(recovery.restart(TranslationError::Worker, failed, now));
+        assert!(!recovery.without_vulkan);
+        let (retried, started) = recovery
+            .next(&mut queued, None, now + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            (retried.session, retried.segment, retried.revision),
+            (1, 4, 4)
+        );
+        assert_eq!(started, now);
+        assert_eq!(queued.len(), 1);
+        assert!(!recovery.restart(TranslationError::Worker, retried, started));
+        assert_eq!(recovery.next(&mut queued, None, now).unwrap().0.segment, 5);
+    }
+
+    #[test]
+    fn cancellation_timeout_retires_vulkan_for_subsequent_worker_starts() {
+        let now = Instant::now();
+        let mut draft = final_text_job(1, 4, "en", "Draft", now);
+        draft.clock = None;
+        let mut queued = Queue::new(4);
+        queued.push_final(final_text_job(1, 5, "en", "Final", now), |_| false);
+        let mut recovery = TranslationRecovery::default();
+        assert!(recovery.restart(TranslationError::CancelTimeout, draft, now));
+        assert!(recovery.without_vulkan);
+        let (final_job, started) = recovery.next(&mut queued, Some((1, now)), now).unwrap();
+        assert_eq!(final_job.segment, 5);
+        recovery.succeeded();
+        assert!(recovery.restart(TranslationError::Worker, final_job, started));
+        assert!(recovery.without_vulkan);
+    }
+
+    fn final_text_job(
+        session: u64,
+        segment: u64,
+        language: &str,
+        value: &str,
+        now: Instant,
+    ) -> Job<Text> {
+        Job {
+            session,
+            segment,
+            revision: segment,
+            draft_deadline: None,
+            clock: Some(SegmentClock::new(session, segment, 200, now, now)),
+            data: Text {
+                language: language.into(),
+                value: value.into(),
+            },
+        }
     }
 
     #[test]

@@ -20,11 +20,11 @@ class DirectTranslationTest(unittest.TestCase):
                 {'role': 'translation', 'file': 'mt.gguf', 'sha256': 'pinned digest'},
             ]), patch('hy_mt.start_server') as start:
                 with self.assertRaisesRegex(LookupError, 'missing_models'):
-                    with start_translation(root, 'auto'):
+                    with start_translation(root, 'cpu'):
                         self.fail('The unverified weight must not be loaded')
                 start.assert_not_called()
 
-    def test_auto_reserves_gpu_for_asr_and_explicit_gpu_can_fall_back_to_cpu(self):
+    def test_runtime_loader_only_opens_the_requested_backend(self):
         @contextlib.contextmanager
         def start(executable, weights, *, backend):
             calls.append(backend)
@@ -47,16 +47,15 @@ class DirectTranslationTest(unittest.TestCase):
                     patch('hy_mt.runtime_directory', side_effect=lambda: contextlib.nullcontext(root)), \
                     patch('hy_mt.extract_runtime', return_value=root / 'llama-server.exe'), \
                     patch('hy_mt.start_server', side_effect=start):
-                for preference, expected in [('auto', ['cpu']), ('gpu', ['gpu', 'cpu'])]:
-                    calls = []
-                    with start_translation(root, preference) as result:
-                        self.assertEqual(result, (1234, 'token'))
-                    self.assertEqual(calls, expected)
                 calls = []
-                with self.assertRaises(LookupError):
-                    with start_translation(root, 'gpu', gpu_only=True):
-                        self.fail('GPU-only drafts cannot fall back to Hy-MT2 CPU')
+                with self.assertRaisesRegex(OSError, 'Vulkan unavailable'):
+                    with start_translation(root, 'gpu'):
+                        self.fail('The caller owns fallback')
                 self.assertEqual(calls, ['gpu'])
+                calls = []
+                with start_translation(root, 'cpu') as result:
+                    self.assertEqual(result, (1234, 'token'))
+                self.assertEqual(calls, ['cpu'])
 
     def test_only_returns_a_completed_translation_and_keeps_spoken_input_separate(self):
         connection = MagicMock()
