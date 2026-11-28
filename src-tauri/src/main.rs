@@ -18,6 +18,7 @@ mod translation;
 mod tray;
 mod usage;
 mod vad_gain;
+mod window_size;
 mod worker;
 
 use asr::{Acceleration, AsrModel, Backend};
@@ -27,8 +28,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::mpsc;
-use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, WindowEvent};
@@ -111,8 +110,7 @@ pub(crate) struct Application {
     pub(crate) session: AtomicU64,
     pub(crate) preparing_models: AtomicBool,
     pub(crate) tray: Mutex<Option<tray::TrayMenu>>,
-    // Resize events go through one coalescing writer thread, not a disk write per event.
-    pub(crate) window_size: mpsc::Sender<[f64; 2]>,
+    pub(crate) window_size: window_size::Writer,
 }
 
 fn default_model_directory(home: &Path) -> PathBuf {
@@ -179,17 +177,13 @@ fn main() {
                 .ok()
                 .and_then(|data| serde_json::from_slice(&data).ok())
                 .unwrap_or_default();
-            let (window_size, window_size_events) = mpsc::channel::<[f64; 2]>();
             let size_directory = directory.clone();
-            std::thread::spawn(move || {
-                while let Ok(mut size) = window_size_events.recv() {
-                    // Wait for the drag to pause so one resize writes one file.
-                    while let Ok(next) = window_size_events.recv_timeout(Duration::from_millis(300))
-                    {
-                        size = next;
-                    }
-                    if let Ok(bytes) = serde_json::to_vec(&size) {
-                        let _ = fs::write(size_directory.join(WINDOW_SIZE_FILE), bytes);
+            let window_size = window_size::Writer::spawn(move |size| {
+                if let Ok(bytes) = serde_json::to_vec(&size) {
+                    // A failed or interrupted write leaves the previous size readable.
+                    let temporary = size_directory.join("window.tmp");
+                    if fs::write(&temporary, bytes).is_ok() {
+                        let _ = fs::rename(temporary, size_directory.join(WINDOW_SIZE_FILE));
                     }
                 }
             });
@@ -284,7 +278,12 @@ fn main() {
                 return;
             }
             if let Some(state) = window.app_handle().try_state::<Application>() {
-                let _ = state.window_size.send([size.width, size.height]);
+                let size = [size.width, size.height];
+                if matches!(event, WindowEvent::CloseRequested { .. }) {
+                    state.window_size.save(size);
+                } else {
+                    state.window_size.resize(size);
+                }
             }
         })
         .run(tauri::generate_context!())

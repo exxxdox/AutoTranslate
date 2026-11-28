@@ -199,6 +199,7 @@ pub(crate) fn quit_app(app: &AppHandle) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    state.window_size.flush();
     app.exit(0);
 }
 
