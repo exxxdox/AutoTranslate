@@ -41,7 +41,7 @@ export async function renderOverlay(root: HTMLElement, desktop: boolean) {
       }
       const lines = subtitleLines(subtitle)
       if (lines.length === group.children.length && lines.every((text, index) => group!.children[index].textContent === text)) continue
-      // Replace the sentences atomically while preserving the recognition window's revision and position.
+      // Update the text in place so the segment keeps its position when a draft is finalized.
       group.replaceChildren(...lines.map(text => {
         const row = document.createElement('p')
         row.className = 'subtitle-surface overlay-text'
