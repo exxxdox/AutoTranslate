@@ -6,6 +6,7 @@ export type PipelineConfig = {
   vadContextFrames: number
   vadThreads: number
   startProbability: number
+  boostedStartProbability?: number
   keepProbability: number
   silentRms: number
   startFrames: number

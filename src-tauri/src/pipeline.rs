@@ -27,6 +27,13 @@ const IDLE_REPORT_LIMIT: Duration = Duration::from_nanos(
     (IDLE_SILENCE_LIMIT as u64 * 1_000_000_000).div_ceil(core::SAMPLE_RATE as u64),
 );
 const VAD_CONTEXT_FRAMES: usize = 4;
+const VAD_TARGET_PEAK: f32 = 0.25;
+const VAD_REGULAR_MAX_GAIN: f32 = 4.0;
+const VAD_QUIET_MAX_GAIN: f32 = 64.0;
+const VAD_QUIET_PEAK: f32 = 0.0016;
+const VAD_REGULAR_PEAK: f32 = 0.0040;
+const VAD_BOOSTED_GAIN: f32 = 8.0;
+const VAD_BOOSTED_START: f32 = 0.70;
 const VAD_THREADS: i32 = 1;
 const QUEUE_CAPACITY: usize = 16;
 const VULKAN_DRAFT_INTERVAL: Duration = Duration::from_secs(1);
@@ -79,6 +86,7 @@ pub fn config() -> serde_json::Value {
         "vadContextFrames": VAD_CONTEXT_FRAMES,
         "vadThreads": VAD_THREADS,
         "startProbability": core::START_SPEECH,
+        "boostedStartProbability": VAD_BOOSTED_START,
         "keepProbability": core::KEEP_SPEECH,
         "silentRms": core::SILENT_RMS,
         "startFrames": core::START_FRAMES,
@@ -536,7 +544,14 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 } else {
                     &[]
                 };
-                let speech_frame = speech_gate.update_with_onset(audible, probabilities);
+                // A strongly amplified background needs more evidence before opening a segment.
+                let start_probability = if gain > VAD_BOOSTED_GAIN {
+                    VAD_BOOSTED_START
+                } else {
+                    core::START_SPEECH
+                };
+                let speech_frame =
+                    speech_gate.update_with_onset(audible, probabilities, start_probability);
                 let speech = speech_frame.is_speech();
                 let mut turn_error = None;
                 let mut turn_score = None;
@@ -741,11 +756,14 @@ fn vad_input<'a>(
 }
 
 fn vad_gain(samples: &[f32]) -> f32 {
-    // Lift quiet playback for VAD while preserving original PCM for recognition.
+    // Limit extra gain to quiet loopback audio. Moderate peaks return to the original cap,
+    // where extra amplification can make an instrumental background trigger speech.
     let peak = samples
         .iter()
         .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-    0.25 / peak.clamp(0.0625, 0.25)
+    let quiet = ((VAD_REGULAR_PEAK - peak) / (VAD_REGULAR_PEAK - VAD_QUIET_PEAK)).clamp(0.0, 1.0);
+    let gain_cap = VAD_REGULAR_MAX_GAIN + quiet * (VAD_QUIET_MAX_GAIN - VAD_REGULAR_MAX_GAIN);
+    VAD_TARGET_PEAK / peak.clamp(VAD_TARGET_PEAK / gain_cap, VAD_TARGET_PEAK)
 }
 
 fn phase(finalized: bool) -> &'static str {
@@ -1347,16 +1365,40 @@ mod tests {
     fn vad_quiet_frames_skip_inference_but_remain_in_the_next_input() {
         let mut recent_audio = Vec::new();
         let mut vad_audio = Vec::new();
-        let quiet = [0.0001; FRAME];
-        let (_, input) = vad_input(&quiet, false, &mut recent_audio, &mut vad_audio);
+        let quiet = [0.00001; FRAME];
+        let audible = core::frame_rms(&quiet) >= core::SILENT_RMS;
+        let (_, input) = vad_input(&quiet, audible, &mut recent_audio, &mut vad_audio);
         assert!(input.is_none());
 
         let audible = [0.125; FRAME];
         let (gain, input) = vad_input(&audible, true, &mut recent_audio, &mut vad_audio);
         let input = input.unwrap();
         assert_eq!(gain, 2.0);
-        assert_eq!(&input[..FRAME], &[0.0002; FRAME]);
+        assert_eq!(&input[..FRAME], &[0.00002; FRAME]);
         assert_eq!(&input[FRAME..], &[0.25; FRAME]);
+    }
+
+    #[test]
+    fn quiet_speech_reaches_vad_with_bounded_gain() {
+        let frame = [0.00008; FRAME];
+        let mut recent_audio = Vec::new();
+        let mut vad_audio = Vec::new();
+        let audible = core::frame_rms(&frame) >= core::SILENT_RMS;
+        let (gain, input) = vad_input(&frame, audible, &mut recent_audio, &mut vad_audio);
+
+        let input = input.expect("low-level speech must reach the VAD");
+        assert_eq!(gain, VAD_QUIET_MAX_GAIN);
+        assert_eq!(input[FRAME - 1], frame[FRAME - 1] * VAD_QUIET_MAX_GAIN);
+        assert_eq!(recent_audio, frame);
+    }
+
+    #[test]
+    fn ordinary_audio_retains_the_existing_vad_gain() {
+        let transition_gain = vad_gain(&[0.0028; FRAME]);
+        assert!(transition_gain > VAD_REGULAR_MAX_GAIN && transition_gain < VAD_QUIET_MAX_GAIN);
+        assert_eq!(vad_gain(&[VAD_REGULAR_PEAK; FRAME]), VAD_REGULAR_MAX_GAIN);
+        assert_eq!(vad_gain(&[0.02; FRAME]), 4.0);
+        assert_eq!(vad_gain(&[0.125; FRAME]), 2.0);
     }
 
     #[test]

@@ -108,7 +108,8 @@ impl<T> Queue<T> {
 // Starting a phrase needs two consecutive high-probability frames; keeping it needs a lower one.
 pub const START_SPEECH: f32 = 0.5;
 pub const KEEP_SPEECH: f32 = 0.30;
-pub const SILENT_RMS: f32 = 0.0005;
+// Guard digital silence and residual noise while allowing quiet loopback speech into Silero.
+pub const SILENT_RMS: f32 = 0.00004;
 pub const START_FRAMES: u8 = 2;
 pub const RELEASE_FRAMES: u8 = 5;
 pub const SAMPLE_RATE: usize = 16_000;
@@ -181,11 +182,20 @@ pub fn frame_rms(samples: &[f32]) -> f32 {
 impl SpeechGate {
     #[cfg(test)]
     pub fn update(&mut self, samples: &[f32], probabilities: &[f32]) -> bool {
-        self.update_with_onset(frame_rms(samples) >= SILENT_RMS, probabilities)
-            .is_speech()
+        self.update_with_onset(
+            frame_rms(samples) >= SILENT_RMS,
+            probabilities,
+            START_SPEECH,
+        )
+        .is_speech()
     }
 
-    pub fn update_with_onset(&mut self, audible: bool, probabilities: &[f32]) -> SpeechFrame {
+    pub fn update_with_onset(
+        &mut self,
+        audible: bool,
+        probabilities: &[f32],
+        start_probability: f32,
+    ) -> SpeechFrame {
         let recent = || probabilities.iter().rev().take(3).copied();
         if self.speaking {
             let voiced = audible && recent().any(|value| value >= KEEP_SPEECH);
@@ -195,7 +205,7 @@ impl SpeechGate {
                 self.reset();
             }
             return voiced.into();
-        } else if audible && recent().any(|value| value >= START_SPEECH) {
+        } else if audible && recent().any(|value| value >= start_probability) {
             self.streak += 1;
             if self.streak >= START_FRAMES {
                 self.speaking = true;
@@ -442,13 +452,13 @@ mod tests {
         let voice = [0.05; 1536];
         let quiet = [0.0; 1536];
         for frame in 0..2 {
-            let speech = gate.update_with_onset(true, &[0.9; 3]);
+            let speech = gate.update_with_onset(true, &[0.9; 3], START_SPEECH);
             let frame_end = now + Duration::from_millis((frame + 1) * 96);
             assert!(segmenter.push(&voice, speech, frame_end).is_none());
         }
         let job = (2..8)
             .find_map(|frame| {
-                let speech = gate.update_with_onset(false, &[0.0; 3]);
+                let speech = gate.update_with_onset(false, &[0.0; 3], START_SPEECH);
                 segmenter.push(
                     &quiet,
                     speech,
@@ -471,23 +481,23 @@ mod tests {
         let second_voice = [0.08; 1536];
         let quiet = [0.0; 1536];
         for _ in 0..2 {
-            let speech = gate.update_with_onset(true, &[0.9; 3]);
+            let speech = gate.update_with_onset(true, &[0.9; 3], START_SPEECH);
             assert!(segmenter.push(&first_voice, speech, now).is_none());
         }
         for _ in 0..5 {
-            let speech = gate.update_with_onset(false, &[]);
+            let speech = gate.update_with_onset(false, &[], START_SPEECH);
             assert!(segmenter.push(&quiet, speech, now).is_none());
         }
-        let speech = gate.update_with_onset(true, &[0.9; 3]);
+        let speech = gate.update_with_onset(true, &[0.9; 3], START_SPEECH);
         let first = segmenter
             .push(&second_voice, speech, now)
             .expect("the previous phrase ends");
         assert!(!first.samples.contains(&0.08));
-        let speech = gate.update_with_onset(true, &[0.9; 3]);
+        let speech = gate.update_with_onset(true, &[0.9; 3], START_SPEECH);
         assert!(segmenter.push(&second_voice, speech, now).is_none());
         let second = (0..6)
             .find_map(|_| {
-                let speech = gate.update_with_onset(false, &[]);
+                let speech = gate.update_with_onset(false, &[], START_SPEECH);
                 segmenter.push(&quiet, speech, now)
             })
             .expect("the next phrase keeps both onset frames");
@@ -668,6 +678,17 @@ mod tests {
     }
 
     #[test]
+    fn stronger_start_probability_still_uses_the_regular_speech_hold() {
+        let mut gate = SpeechGate::default();
+        for _ in 0..2 {
+            assert!(!gate.update_with_onset(true, &[0.65], 0.70).is_speech());
+        }
+        assert!(!gate.update_with_onset(true, &[0.71], 0.70).is_speech());
+        assert!(gate.update_with_onset(true, &[0.71], 0.70).is_speech());
+        assert!(gate.update_with_onset(true, &[0.32], 0.70).is_speech());
+    }
+
+    #[test]
     fn quiet_speech_resumes_after_a_brief_vad_dropout() {
         let mut gate = SpeechGate::default();
         assert!(!gate.update(&voiced(), &[0.7]));
@@ -693,7 +714,7 @@ mod tests {
     #[test]
     fn near_silence_never_starts_speech() {
         let mut gate = SpeechGate::default();
-        let near_silence = vec![0.0001; 1600];
+        let near_silence = vec![0.00001; 1600];
         assert!(!gate.update(&near_silence, &[0.9]));
         assert!(!gate.update(&near_silence, &[0.9]));
     }

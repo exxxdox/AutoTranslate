@@ -190,6 +190,8 @@ export function bindDashboard(root: HTMLElement) {
   ) {
     const t = (key: CopyKey) => copy[locale][key]
     const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 4 })
+    // The quiet-signal gate uses values below the precision of the other diagnostics.
+    const rms = new Intl.NumberFormat(locale, { maximumFractionDigits: 6 })
     const ms = (duration: number) => `${number.format(duration)} ms`
     const fragment = (step: { segment: number; phase: 'draft' | 'final' }) =>
       `${t('fragment')} #${step.segment} · ${t(step.phase === 'draft' ? 'draftPhase' : 'finalPhase')}`
@@ -219,7 +221,7 @@ export function bindDashboard(root: HTMLElement) {
     vadEmpty.hidden = !!signal
     if (signal) {
       const values = [
-        number.format(signal.rms), `×${number.format(signal.gain)}`, ms(signal.bufferedMs),
+        rms.format(signal.rms), `×${number.format(signal.gain)}`, ms(signal.bufferedMs),
         `${number.format(signal.silenceMs)} / ${ms(signal.endSilenceMs)}`,
       ]
       vadValues.forEach((node, index) => { node.textContent = values[index] })
@@ -233,14 +235,17 @@ export function bindDashboard(root: HTMLElement) {
 
     if (config) {
       const frame = config.vadWindowSamples * config.vadWindowsPerFrame
+      const start = number.format(config.startProbability * 100)
+      const boosted = config.boostedStartProbability
+      const onset = boosted === undefined ? start : `${start}–${number.format(boosted * 100)}`
       const parameters = {
-        vadThresholds: `${number.format(config.startProbability * 100)}% / ${number.format(config.keepProbability * 100)}%`,
+        vadThresholds: `${onset}% / ${number.format(config.keepProbability * 100)}%`,
         silenceCut: ms(config.endSilenceMs),
         smartTurnGate: config.smartTurn ? `${ms(config.turnHoldMs)} / ${number.format(config.turnThreshold * 100)}%` : '—',
         minimumAndPreview: `${ms(config.minSpeechMs)} / ${ms(config.previewIntervalMs)}`,
         vadFrame: `${ms(frame / config.sampleRate * 1000)} · ${config.vadWindowsPerFrame} × ${config.vadWindowSamples}`,
         vadGate: `${config.startFrames} / ${config.releaseFrames}`,
-        vadRms: number.format(config.silentRms),
+        vadRms: rms.format(config.silentRms),
         vadWorker: `${config.vadContextFrames} / ${config.vadThreads}`,
         preRollAndPad: `${ms(config.preRollMs)} / ${ms(config.trailingPadMs)}`,
         longAndMax: `${ms(config.longPhraseMs)} / ${ms(config.maxAudioMs)}`,
