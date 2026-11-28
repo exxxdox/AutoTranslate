@@ -217,6 +217,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
+ "tempfile",
  "wasapi",
  "whisper-rs",
  "windows",

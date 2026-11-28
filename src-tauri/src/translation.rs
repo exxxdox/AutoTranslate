@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -31,11 +31,10 @@ pub enum TranslationRoute {
 }
 
 pub struct Translator {
-    child: Child,
-    input: ChildStdin,
+    process: worker::IsolatedProcess,
     output: Receiver<Reply>,
     id: u64,
-    acceleration: Acceleration,
+    vulkan: bool,
     direct_ready: bool,
 }
 
@@ -56,16 +55,17 @@ impl Translator {
         acceleration: Acceleration,
         stop: &AtomicBool,
     ) -> Result<Self, TranslationError> {
-        let mut child = worker::command(executable)
+        let mut command = worker::command(executable);
+        command
             .arg(model_dir.join("argos"))
-            .args(["--acceleration", acceleration.id()])
+            .args(["--acceleration", acceleration.id()]);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| TranslationError::Worker)?;
-        let input = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
+            .stderr(Stdio::null());
+        let mut process =
+            worker::IsolatedProcess::spawn(&mut command).map_err(|_| TranslationError::Worker)?;
+        let stdout = process.child.stdout.take().expect("piped stdout");
         let (sender, output) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -90,17 +90,16 @@ impl Translator {
             }
         });
         let mut worker = Self {
-            child,
-            input,
+            process,
             output,
             id: 0,
-            acceleration,
+            vulkan: acceleration == Acceleration::Gpu,
             direct_ready: false,
         };
         let id = worker.send("", "", false)?;
         receive_reply(
             id,
-            &mut worker.input,
+            worker.process.child.stdin.as_mut().expect("piped stdin"),
             &worker.output,
             stop,
             Duration::from_secs(25),
@@ -119,12 +118,11 @@ impl Translator {
         should_cancel: impl Fn() -> bool,
         mut on_route: impl FnMut(TranslationRoute, bool),
     ) -> Result<String, TranslationError> {
-        let direct = (finalized || self.acceleration == Acceleration::Gpu)
-            && !matches!(language, "zh" | "yue");
+        let direct = (finalized || self.vulkan) && !matches!(language, "zh" | "yue");
         // A GPU final can encounter a cold CPU fallback even after Vulkan was warmed.
         let timeout = if !direct {
             6
-        } else if !self.direct_ready || (finalized && self.acceleration == Acceleration::Gpu) {
+        } else if !self.direct_ready || (finalized && self.vulkan) {
             80
         } else {
             20
@@ -133,7 +131,7 @@ impl Translator {
         let mut route = None;
         let result = receive_reply(
             id,
-            &mut self.input,
+            self.process.child.stdin.as_mut().expect("piped stdin"),
             &self.output,
             stop,
             Duration::from_secs(timeout),
@@ -161,7 +159,7 @@ impl Translator {
         let id = self.id;
         self.id += 1;
         writeln!(
-            self.input,
+            self.process.child.stdin.as_mut().expect("piped stdin"),
             "{}",
             json!({"id": id, "language": language, "text": text, "final": finalized})
         )
@@ -233,16 +231,37 @@ fn receive_reply(
     }
 }
 
-impl Drop for Translator {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_translator_allows_the_worker_to_clean_up_after_eof() {
+        let powershell = Path::new(&std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let mut process = worker::IsolatedProcess::spawn(
+            worker::command(&powershell)
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg("$null = [Console]::In.ReadToEnd(); [Console]::WriteLine('graceful')")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        let mut stdout = process.child.stdout.take().unwrap();
+        let (_sender, output) = mpsc::channel();
+        let translator = Translator {
+            process,
+            output,
+            id: 0,
+            vulkan: false,
+            direct_ready: false,
+        };
+        drop(translator);
+
+        let mut cleanup_message = String::new();
+        stdout.read_to_string(&mut cleanup_message).unwrap();
+        assert_eq!(cleanup_message.trim(), "graceful");
+    }
 
     #[test]
     fn vulkan_draft_sends_one_cancel_and_waits_for_the_matching_terminal_reply() {
