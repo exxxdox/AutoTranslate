@@ -61,6 +61,8 @@ python -B -m unittest discover -s sidecar -v
 
 Rust 测试中的 `system_audio_reaches_chinese_subtitles` 会实际播放指定 WAV 并监听默认输出设备，默认跳过。执行前选择可正常播放的输出设备，设好 `AUTOTRANSLATE_SMOKE_MODELS`、`AUTOTRANSLATE_SMOKE_WORKER`、`AUTOTRANSLATE_SMOKE_WAV`，分别指向模型目录、翻译进程 EXE 和 whisper.cpp 的 `jfk.wav` 测试素材。运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml system_audio_reaches_chinese_subtitles -- --ignored`。
 
+如果默认输出设备正在播放其他音频，可把 `AUTOTRANSLATE_SMOKE_DEVICE` 设为设置页显示的备用输出设备全名。测试会在同一个设备上播放和采集。
+
 设置 `AUTOTRANSLATE_SMOKE_ACCELERATION=gpu` 可验证自动选中 Vulkan 转写及 Argos 草稿。设为 `gpu-drafts` 可验证显式 GPU 模式的转写和草稿都使用 Vulkan。设为 `fallback` 并用 `VK_LOADER_DRIVERS_DISABLE=*` 隐藏驱动，可验证显式 GPU 模式回退到 CPU 后继续生成字幕。完成后清除测试环境变量。
 
 可选环境变量 `AUTOTRANSLATE_SMOKE_MODEL` 接受 `low`、`medium` 或 `high`，用同一段系统音频验证每档从转写到中文字幕的链路。测试通过仅表明链路能运行，识别质量和延迟需用实际影视对白比较。

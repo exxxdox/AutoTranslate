@@ -1,13 +1,29 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { formatSpeechLanguages, getLocale, nextSubtitle, rollSubtitles, type Subtitle, type SubtitleRoll } from '../src/presentation.ts'
-import { defaults, gpuDraftInstallNotice, modelDownloadState, setSubtitleStyle } from '../src/state.ts'
+import { defaults, gpuDraftInstallNotice, modelDownloadState, setSubtitleStyle, type Timing } from '../src/state.ts'
 import { applyTrace, emptyTrace } from '../src/trace.ts'
-import { pipelineSteps } from '../src/dashboard.ts'
+import { dashboardTiming, pipelineSteps } from '../src/dashboard.ts'
+
+test('the dashboard preserves the last timing through stop and waits for the next run', () => {
+  const sample: Timing = { session: 2, segment: 3, speechMs: 100, segmentationMs: 0, asrQueueMs: 0,
+    asrMs: 0, translationQueueMs: 0, translationMs: 0, dispatchMs: 0, endToDispatchMs: 0 }
+  assert.equal(dashboardTiming(sample, 'running', 2), sample)
+  assert.equal(dashboardTiming(sample, 'stopping', 3), sample)
+  assert.equal(dashboardTiming(sample, 'idle', 4), sample)
+  assert.equal(dashboardTiming(sample, 'starting', 5), null)
+  assert.equal(dashboardTiming(sample, 'running', 5), null)
+  assert.equal(dashboardTiming(null, 'running', 5), null)
+})
+
+test('the capture station waits until the running pipeline opens the audio device', () => {
+  assert.equal(pipelineSteps('en', true, emptyTrace, null, false).capture.label, 'captureWaiting')
+  assert.equal(pipelineSteps('en', true, emptyTrace, null, true).capture.label, 'stepMonitoring')
+})
 
 test('the dashboard identifies which stage dropped audio or a final', () => {
   const trace = applyTrace(emptyTrace, { kind: 'loss', session: 2, captureMs: 250, recognitionFinals: 1, translationFinals: 2 })
-  const stations = pipelineSteps('en', true, trace, null)
+  const stations = pipelineSteps('en', true, trace, null, true)
   assert.equal(stations.capture.note, 'Dropped audio · 250 ms')
   assert.equal(stations.asrStation.note, 'Dropped finals · 1')
   assert.equal(stations.translationStation.note, 'Dropped finals · 2')
@@ -22,7 +38,7 @@ test('the dashboard preserves the latest cut and each worker’s current segment
     recognition: { kind: 'recognition', session: 2, segment: 8, phase: 'draft', state: 'working' },
     translation: { kind: 'translation', session: 2, segment: 7, phase: 'final', state: 'working', route: 'hyMt' },
     dispatch: { kind: 'dispatch', session: 2, segment: 6, phase: 'final' },
-  }, null)
+  }, null, true)
   assert.deepEqual(steps.vadStation, { state: 'idle', label: 'stepQuiet', detail: '0%' })
   assert.deepEqual(steps.smartTurnLive, { state: 'held', label: 'turnHeld', detail: '#9 · 18%' })
   assert.deepEqual(steps.segmentStation, { state: 'working', label: 'stepBuffering', detail: '600 ms', note: 'Latest cut #8 Draft' })
@@ -35,7 +51,7 @@ test('the dashboard preserves the latest cut and each worker’s current segment
 test('stopped dashboards clear live readings and work in progress', () => {
   const steps = pipelineSteps('zh-CN', false, applyTrace(emptyTrace, {
     session: 1, kind: 'recognition', segment: 3, phase: 'draft', state: 'working',
-  }), null)
+  }), null, false)
   assert.deepEqual(steps.asrStation, { state: 'idle', label: 'stepWaiting', detail: '—' })
   assert.equal(steps.smartTurnLive.label, 'stepWaiting')
 })
@@ -93,11 +109,11 @@ test('translation station reports the actual draft route and cancellation preser
   } as const
 
   const gpu = applyTrace(previous, next)
-  assert.equal(pipelineSteps('en', true, gpu, null).translationStation.note, 'Hy-MT2 · Vulkan')
+  assert.equal(pipelineSteps('en', true, gpu, null, true).translationStation.note, 'Hy-MT2 · Vulkan')
   const fallback = applyTrace(gpu, { ...next, route: 'argos' })
-  assert.equal(pipelineSteps('en', true, fallback, null).translationStation.note, 'Argos · CPU')
+  assert.equal(pipelineSteps('en', true, fallback, null, true).translationStation.note, 'Argos · CPU')
   const cancelled = applyTrace(gpu, { ...next, state: 'cancelled' })
-  assert.deepEqual(pipelineSteps('en', true, cancelled, null).translationStation, {
+  assert.deepEqual(pipelineSteps('en', true, cancelled, null, true).translationStation, {
     state: 'cancelled', label: 'stepCancelled', detail: '#7 Draft', note: 'Hy-MT2 · Vulkan',
   })
   assert.equal(cancelled.translationResult, last)

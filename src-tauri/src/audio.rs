@@ -10,6 +10,7 @@ const IDLE_PAUSE: Duration = Duration::from_millis(600);
 const ENDPOINT_CHECK: Duration = Duration::from_millis(500);
 
 pub enum CaptureEvent {
+    Ready(bool),
     Samples(Vec<f32>, Instant),
     Idle(Duration),
     Discontinuity,
@@ -139,14 +140,8 @@ pub fn capture(
             &mut on_packet,
         ) {
             Ok(None) => return Ok(()),
-            Ok(Some(next_device)) => {
-                on_packet(CaptureEvent::Discontinuity);
-                device = next_device;
-            }
-            Err(error) => {
-                on_packet(CaptureEvent::Discontinuity);
-                return Err(error.to_string());
-            }
+            Ok(Some(next_device)) => device = next_device,
+            Err(error) => return Err(error.to_string()),
         }
     }
     Ok(())
@@ -180,6 +175,7 @@ fn stream_endpoint(
     let source = client.get_audiocaptureclient()?;
     let mut bytes = vec![0; client.get_buffer_size()? as usize * 4];
     client.start_stream()?;
+    on_packet(CaptureEvent::Ready(true));
 
     let result = (|| {
         let mut last_packet = None;
@@ -233,6 +229,7 @@ fn stream_endpoint(
     })();
     // A removed endpoint can also refuse Stop. Keep the error that led us here.
     let _ = client.stop_stream();
+    on_packet(CaptureEvent::Ready(false));
     result
 }
 

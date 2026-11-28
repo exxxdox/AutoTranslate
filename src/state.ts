@@ -41,9 +41,10 @@ export function gpuDraftInstallNotice(
 export type Usage = { memoryMb: number; vramMb: number | null; cpuPercent: number | null }
 
 export type Status = {
-  state: 'idle' | 'starting' | 'running' | 'error'
+  state: 'idle' | 'starting' | 'running' | 'stopping' | 'error'
   message: string | null
   backend: 'cpu' | 'gpu' | null
+  captureReady: boolean
   detectedLanguage: string | null
   supportedLanguages: string[]
 }

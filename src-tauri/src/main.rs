@@ -67,6 +67,7 @@ pub(crate) struct Status {
     pub(crate) state: &'static str,
     pub(crate) message: Option<&'static str>,
     pub(crate) backend: Option<Backend>,
+    pub(crate) capture_ready: bool,
     pub(crate) detected_language: Option<String>,
     pub(crate) supported_languages: &'static [&'static str],
 }
@@ -77,6 +78,7 @@ impl Default for Status {
             state: "idle",
             message: None,
             backend: None,
+            capture_ready: false,
             detected_language: None,
             supported_languages: pipeline::SUPPORTED_LANGUAGES,
         }
@@ -87,8 +89,19 @@ pub(crate) struct Control {
     pub(crate) settings: Settings,
     pub(crate) status: Status,
     pub(crate) run: Option<Arc<AtomicBool>>,
+    pub(crate) quitting: bool,
     pub(crate) subtitle: pipeline::Subtitle,
     pub(crate) timing: Option<timing::Timing>,
+}
+
+impl Control {
+    pub(crate) fn can_start(&self) -> bool {
+        self.run.is_none() && !self.quitting
+    }
+
+    pub(crate) fn begin_quit(&mut self) -> bool {
+        !std::mem::replace(&mut self.quitting, true)
+    }
 }
 
 pub(crate) struct Application {
@@ -197,6 +210,7 @@ fn main() {
                     settings,
                     status: Status::default(),
                     run: None,
+                    quitting: false,
                     subtitle: pipeline::Subtitle::clear(0, 0),
                     timing: None,
                 }),
@@ -279,6 +293,25 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quitting_blocks_start_even_after_the_worker_is_gone() {
+        let mut control = super::Control {
+            settings: super::Settings::default(),
+            status: super::Status::default(),
+            run: None,
+            quitting: false,
+            subtitle: super::pipeline::Subtitle::clear(0, 0),
+            timing: None,
+        };
+        assert!(control.can_start());
+        control.run = Some(super::Arc::new(super::AtomicBool::new(false)));
+        assert!(!control.can_start());
+        assert!(control.begin_quit());
+        control.run = None;
+        assert!(!control.can_start());
+        assert!(!control.begin_quit());
+    }
+
     #[test]
     fn status_distinguishes_detection_from_languages_supported_for_subtitles() {
         let mut status = super::Status::default();

@@ -74,6 +74,7 @@ impl Subtitle {
 pub enum Event {
     Subtitle(Subtitle, Option<SegmentClock>),
     Running(Backend, Option<&'static str>),
+    CaptureReady(bool),
     DetectedLanguage(Option<String>),
     Trace(Trace),
 }
@@ -191,6 +192,7 @@ enum Output {
         unfinished: bool,
     },
     Warning(&'static str),
+    CaptureReady(bool),
     CpuFallback,
     Failed(&'static str),
     Trace(Trace),
@@ -206,7 +208,7 @@ impl Packet {
     fn audio_samples(&self) -> usize {
         match &self.event {
             CaptureEvent::Samples(samples, _) => samples.len(),
-            CaptureEvent::Idle(_) | CaptureEvent::Discontinuity => 0,
+            CaptureEvent::Ready(_) | CaptureEvent::Idle(_) | CaptureEvent::Discontinuity => 0,
         }
     }
 }
@@ -270,11 +272,23 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         let dropped_samples = &dropped_audio_samples;
         let backlog = &overrun_backlog;
         scope.spawn(move || {
-            let mut recovering = false;
+            let mut capture_ready = false;
             while !stop.load(Relaxed) {
                 let mut idle_complete = false;
                 let result = crate::audio::capture(device, stop, |event| {
                     let completes_idle = match &event {
+                        CaptureEvent::Ready(ready) => {
+                            if !ready {
+                                idle_complete = false;
+                            }
+                            report_capture_readiness(
+                                &mut capture_ready,
+                                *ready,
+                                generation,
+                                &output,
+                            );
+                            return;
+                        }
                         CaptureEvent::Discontinuity => {
                             // Discontinuity must invalidate the queue even when it cannot accept a packet.
                             idle_complete = false;
@@ -294,10 +308,6 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                         event,
                     };
                     let samples = packet.audio_samples();
-                    if samples > 0 && recovering {
-                        let _ = output.send(Output::Warning(""));
-                        recovering = false;
-                    }
                     // Account before publishing so the receiver can safely subtract as soon as it gets the packet.
                     let queued_before = queued_samples.fetch_add(samples, Relaxed);
                     // Idle reports are cumulative, so a dropped tick has no audio to invalidate.
@@ -314,11 +324,6 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     }
                 });
                 if result.is_err() && !stop.load(Relaxed) {
-                    generation.fetch_add(1, Relaxed);
-                    if !recovering {
-                        let _ = output.send(Output::Warning("audio_unavailable"));
-                    }
-                    recovering = true;
                     thread::sleep(Duration::from_millis(400));
                 }
             }
@@ -405,6 +410,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             .or(acceleration_warning)
                             .or(turn_warning),
                     )),
+                    Output::CaptureReady(ready) => emit(Event::CaptureReady(ready)),
                     Output::CpuFallback => {
                         backend = Backend::Cpu;
                         acceleration_warning = Some("gpu_fallback");
@@ -550,7 +556,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     idle_silence.extend_until(elapsed, IDLE_SILENCE_LIMIT, &mut combined);
                     last_end + elapsed.min(IDLE_REPORT_LIMIT)
                 }
-                CaptureEvent::Discontinuity => continue,
+                CaptureEvent::Ready(_) | CaptureEvent::Discontinuity => continue,
             };
             let combined_len = combined.len();
             let mut frames = combined.chunks_exact(FRAME);
@@ -718,6 +724,23 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         stop.store(true, Relaxed);
         result
     })
+}
+
+fn report_capture_readiness(
+    current: &mut bool,
+    ready: bool,
+    generation: &AtomicU64,
+    output: &mpsc::Sender<Output>,
+) {
+    // Translation can clear its own warning while the capture thread is still reconnecting.
+    if *current != ready {
+        // An opened stream ended. Failed attempts to reopen it do not break audio again.
+        if !ready {
+            generation.fetch_add(1, Relaxed);
+        }
+        *current = ready;
+        let _ = output.send(Output::CaptureReady(ready));
+    }
 }
 
 fn frame_end(packet_end: Instant, trailing_samples: usize) -> Instant {
@@ -1573,6 +1596,28 @@ mod tests {
         assert_eq!(ready[0].data.value, "準備が必要なので。");
     }
 
+    #[test]
+    fn successful_capture_and_capture_failure_have_their_own_events() {
+        let (sender, receiver) = mpsc::channel();
+        let mut capture_ready = false;
+        let generation = AtomicU64::new(0);
+        for ready in [false, true, false, false] {
+            report_capture_readiness(&mut capture_ready, ready, &generation, &sender);
+        }
+        sender.send(Output::Warning("")).ok().unwrap();
+        assert_eq!(generation.load(Relaxed), 1);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Output::CaptureReady(true))
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Output::CaptureReady(false))
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(Output::Warning(""))));
+        assert!(receiver.try_recv().is_err());
+    }
+
     fn final_text_job(
         session: u64,
         segment: u64,
@@ -1768,7 +1813,7 @@ mod tests {
         assert!(jobs.pop().is_none());
     }
 
-    fn play_fixture(path: &Path) -> Result<(), String> {
+    fn play_fixture(path: &Path, device_id: Option<&str>) -> Result<(), String> {
         let wav = std::fs::read(path).map_err(|error| error.to_string())?;
         let mut chunks = wav.get(12..).ok_or("Invalid fixture header")?;
         let pcm = loop {
@@ -1790,7 +1835,10 @@ mod tests {
         let result = (|| -> Result<(), wasapi::WasapiError> {
             wasapi::initialize_mta().ok()?;
             let enumerator = DeviceEnumerator::new()?;
-            let device = enumerator.get_default_device(Direction::Render)?;
+            let device = match device_id {
+                Some(id) => enumerator.get_device(id),
+                None => enumerator.get_default_device(Direction::Render),
+            }?;
             let mut client = device.get_iaudioclient()?;
             let (buffer_duration_hns, _) = client.get_device_period()?;
             let format = WaveFormat::new(32, 32, SampleType::Float, 16_000, 2, None);
@@ -1825,11 +1873,24 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "plays a known WAV through the default Windows playback device"]
+    #[ignore = "plays a known WAV through a Windows playback device"]
     fn system_audio_reaches_chinese_subtitles() {
         let model_dir = std::env::var_os("AUTOTRANSLATE_SMOKE_MODELS").expect("model directory");
         let worker = std::env::var_os("AUTOTRANSLATE_SMOKE_WORKER").expect("worker executable");
         let fixture = std::env::var_os("AUTOTRANSLATE_SMOKE_WAV").expect("16 kHz mono WAV fixture");
+        // Use a spare endpoint if another program is playing through the default output.
+        let device = std::env::var("AUTOTRANSLATE_SMOKE_DEVICE")
+            .ok()
+            .map(|name| {
+                let devices = crate::audio::devices().expect("list output devices");
+                let mut matches = devices.into_iter().filter(|(_, label)| label == &name);
+                let (id, _) = matches.next().expect("named output device");
+                assert!(
+                    matches.next().is_none(),
+                    "named output device must be unique"
+                );
+                id
+            });
         let expected_language =
             std::env::var("AUTOTRANSLATE_SMOKE_LANGUAGE").unwrap_or_else(|_| "en".into());
         let expected_text =
@@ -1862,6 +1923,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let session = AtomicU64::new(1);
         let (sender, receiver) = mpsc::channel();
+        let device = device.as_deref();
         thread::scope(|scope| {
             let pipeline = scope.spawn(|| {
                 run(
@@ -1869,7 +1931,7 @@ mod tests {
                         model_dir: Path::new(&model_dir),
                         asr_model,
                         worker: Path::new(&worker),
-                        device: None,
+                        device,
                         acceleration,
                         stop: &stop,
                         session: &session,
@@ -1890,8 +1952,17 @@ mod tests {
                     }
                     _ => return Err("Models or translator did not initialize".into()),
                 }
-                thread::sleep(Duration::from_millis(500));
-                let played = scope.spawn(|| play_fixture(Path::new(&fixture)));
+                let capture_deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match receiver
+                        .recv_timeout(capture_deadline.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(Event::CaptureReady(true)) => break,
+                        Ok(_) => {}
+                        Err(_) => return Err("Playback endpoint did not open".into()),
+                    }
+                }
+                let played = scope.spawn(|| play_fixture(Path::new(&fixture), device));
                 let deadline = Instant::now() + Duration::from_secs(60);
                 let mut chinese = false;
                 let mut detected = false;
@@ -1952,8 +2023,8 @@ mod tests {
                                 "Final subtitle: {} characters",
                                 subtitle.text.chars().count()
                             );
-                            if subtitle.text.contains(&expected_text) {
-                                chinese = true;
+                            chinese |= subtitle.text.contains(&expected_text);
+                            if chinese && detected && streamed && routed && final_routed {
                                 break;
                             }
                         }
@@ -1975,7 +2046,7 @@ mod tests {
                 (chinese && detected && streamed && routed && final_routed)
                     .then_some(())
                     .ok_or_else(|| {
-                        "Expected source language and draft and final subtitles on the selected routes".into()
+                        format!("Expected source language and draft and final subtitles on the selected routes (language={detected}, draft={streamed}, draft route={routed}, final route={final_routed}, expected text={chinese})")
                     })
             })();
             stop.store(true, Relaxed);

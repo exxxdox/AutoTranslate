@@ -26,7 +26,13 @@ type StationView = {
   note?: string
 }
 
-export function pipelineSteps(locale: Locale, running: boolean, trace: Trace, config: PipelineConfig | null): Record<Station, StationView> {
+export function dashboardTiming(timing: Timing | null, state: Status['state'], session: number): Timing | null {
+  // The last reading stays visible when stopping. A fresh dashboard may have only the native snapshot.
+  if (state === 'starting' || (state === 'running' && session !== 0 && timing?.session !== session)) return null
+  return timing
+}
+
+export function pipelineSteps(locale: Locale, running: boolean, trace: Trace, config: PipelineConfig | null, captureReady: boolean): Record<Station, StationView> {
   const t = copy[locale]
   const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 })
   const activeTrace: Trace = running ? trace : { session: trace.session }
@@ -41,7 +47,7 @@ export function pipelineSteps(locale: Locale, running: boolean, trace: Trace, co
   const dropped = (count: number) => `${t.droppedFinals} · ${number.format(count)}`
   return {
     capture: running ? {
-      state: 'done', label: 'stepMonitoring', detail: format,
+      state: captureReady ? 'done' : 'idle', label: captureReady ? 'stepMonitoring' : 'captureWaiting', detail: format,
       ...(loss?.captureMs && { note: `${t.droppedAudio} · ${number.format(loss.captureMs)} ms` }),
     } : { ...waiting, detail: format },
     vadStation: audio ? {
@@ -206,7 +212,7 @@ export function bindDashboard(root: HTMLElement) {
     const usageText = [formatUsage(usage?.cpuPercent, '%'), formatUsage(usage?.memoryMb, ' MB'), formatUsage(usage?.vramMb, ' MB')]
     usageValues.forEach((node, index) => { node.textContent = usageText[index] })
 
-    const steps = pipelineSteps(locale, live, trace, config)
+    const steps = pipelineSteps(locale, live, trace, config, status.captureReady)
     byStation.forEach(({ key, card, state, value, note }) => {
       const step = steps[key]
       card.dataset.stepState = step.state

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { copy, type CopyKey } from './copy'
-import { bindDashboard, dashboardMarkup } from './dashboard'
+import { bindDashboard, dashboardMarkup, dashboardTiming } from './dashboard'
 import { defaults, gpuDraftInstallNotice, modelDownloadState, modelGroups, setSubtitleStyle,
   type ModelGroup, type ModelProgress, type ModelStatus, type Option, type Settings, type Status, type Timing, type Usage } from './state'
 import { formatSpeechLanguages, getLocale } from './presentation'
@@ -195,7 +195,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
   const fixedInputs = [language, device, fontSize, opacity, position, monitor]
 
   let settings = { ...defaults }
-  let status: Status = { state: 'idle', message: null, backend: null, detectedLanguage: null, supportedLanguages: [] }
+  let status: Status = { state: 'idle', message: null, backend: null, captureReady: false, detectedLanguage: null, supportedLanguages: [] }
   let timing: Timing | null = null
   let usage: Usage | null = null
   let trace = emptyTrace
@@ -228,7 +228,9 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     const errorCode = actionError ?? status.message
     const errorText = errorCode && Object.hasOwn(copy[locale], errorCode) ? message(errorCode as CopyKey) : message('failed')
     const active = status.state === 'starting' || status.state === 'running'
-    statusLine.textContent = !desktop ? message('browserOnly') : errorCode ? errorText : message(status.state)
+    const stopping = status.state === 'stopping'
+    const statusKey = status.state === 'running' && !status.captureReady ? 'captureWaiting' : status.state
+    statusLine.textContent = !desktop ? message('browserOnly') : errorCode ? errorText : message(statusKey)
     const degraded = !actionError && (
       errorCode === 'gpu_unavailable' || errorCode === 'gpu_fallback' || errorCode === 'smart_turn_unavailable' || errorCode === 'asr_truncated')
     statusLine.dataset.state = errorCode && !degraded ? 'error' : status.state
@@ -237,15 +239,16 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     const speechLanguages = formatSpeechLanguages(locale, status.detectedLanguage, status.supportedLanguages ?? [])
     detectedLanguage.textContent = speechLanguages.detected ?? message('noLanguageDetected')
     supportedLanguages.textContent = speechLanguages.supported || '—'
-    toggle.textContent = dashboardToggle.textContent = message(active ? 'stop' : 'start')
-    toggle.disabled = dashboardToggle.disabled = refresh.disabled = !desktop || pending !== null
-    asrModel.disabled = acceleration.disabled = !desktop || pending !== null || active
+    toggle.textContent = dashboardToggle.textContent = message(stopping ? 'stopping' : active ? 'stop' : 'start')
+    refresh.disabled = !desktop || pending !== null
+    toggle.disabled = dashboardToggle.disabled = refresh.disabled || stopping
+    asrModel.disabled = acceleration.disabled = toggle.disabled || active
     cleanupButton.disabled = asrModel.disabled
     cleanupStatus.textContent = cleanupCount === null ? '' : cleanupCount === 0
       ? message('cleanupEmpty')
       : message('cleanupDone').replace('{count}', new Intl.NumberFormat(locale).format(cleanupCount))
     for (const control of fixedInputs) control.disabled = pending === 'loading'
-    renderModels(active)
+    renderModels(active || stopping)
     renderDashboard()
   }
 
@@ -292,8 +295,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
 
   function renderDashboard() {
     if (dashboardPage.hidden) return
-    // The last published timing can outlive its audio session in the desktop snapshot.
-    const currentTiming = timing?.session === trace.session ? timing : null
+    const currentTiming = dashboardTiming(timing, status.state, trace.session)
     dashboard.render(locale, settings, status, statusLine.textContent ?? '', trace, pipelineConfig, currentTiming, usage)
   }
 
