@@ -2,11 +2,16 @@ use crate::asr::{Acceleration, Asr, AsrModel, Backend, Recognition};
 use crate::audio::CaptureEvent;
 use crate::core::{self, AudioJob, Gate, Queue, Segmenter, SpeechGate, samples_to_ms};
 use crate::draft::DraftPrefix;
+use crate::endpoint::UnfinishedDraft;
 use crate::japanese::JapaneseContinuation;
 use crate::job::{Job, Text};
+use crate::language_route::LanguageRoute;
 use crate::smart_turn::SmartTurn;
 use crate::timing::SegmentClock;
 use crate::translation::{TranslationError, TranslationRoute, Translator};
+use crate::vad_gain::vad_gain;
+#[cfg(test)]
+use crate::vad_gain::{VAD_QUIET_MAX_GAIN, VAD_REGULAR_MAX_GAIN, VAD_REGULAR_PEAK};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::Mutex;
@@ -27,11 +32,6 @@ const IDLE_REPORT_LIMIT: Duration = Duration::from_nanos(
     (IDLE_SILENCE_LIMIT as u64 * 1_000_000_000).div_ceil(core::SAMPLE_RATE as u64),
 );
 const VAD_CONTEXT_FRAMES: usize = 4;
-const VAD_TARGET_PEAK: f32 = 0.25;
-const VAD_REGULAR_MAX_GAIN: f32 = 4.0;
-const VAD_QUIET_MAX_GAIN: f32 = 64.0;
-const VAD_QUIET_PEAK: f32 = 0.0016;
-const VAD_REGULAR_PEAK: f32 = 0.0040;
 const VAD_BOOSTED_GAIN: f32 = 8.0;
 const VAD_BOOSTED_START: f32 = 0.70;
 const VAD_THREADS: i32 = 1;
@@ -40,6 +40,7 @@ const VULKAN_DRAFT_INTERVAL: Duration = Duration::from_secs(1);
 // Smart Turn can block the audio loop for a few frames; keep enough capture packets buffered.
 const PACKET_CAPACITY: usize = 64;
 const TURN_THRESHOLD: f32 = 0.5;
+const ENDPOINT_DRAFT_AGE: Duration = Duration::from_millis(850);
 const TRACE_INTERVAL: Duration = Duration::from_millis(200);
 const VAD_MODEL: &str = "ggml-silero-v6.2.0.bin";
 /// Subtitle languages with bundled translation support. Keep in sync with the Argos worker.
@@ -141,6 +142,7 @@ pub enum TraceData {
         segment: u64,
         probability: f32,
         accepted: bool,
+        unfinished_draft: bool,
     },
     Recognition {
         segment: u64,
@@ -178,7 +180,16 @@ fn trace_text(text: &str) -> Option<String> {
 
 enum Output {
     Text(Job<String>),
-    DetectedLanguage { session: u64, language: String },
+    DetectedLanguage {
+        session: u64,
+        language: String,
+    },
+    EndpointDraft {
+        session: u64,
+        segment: u64,
+        speech_end: Instant,
+        unfinished: bool,
+    },
     Warning(&'static str),
     CpuFallback,
     Restart,
@@ -343,6 +354,8 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         let mut capture_loss_samples = 0;
         let mut combined = Vec::new();
         let mut last_audio_end = None;
+        let mut last_voiced_at = None;
+        let mut endpoint_draft = None;
         let mut idle_silence = core::IdleSilence::default();
         let mut recent_audio = Vec::with_capacity(FRAME * (VAD_CONTEXT_FRAMES + 1));
         let mut vad_audio = Vec::with_capacity(FRAME * VAD_CONTEXT_FRAMES);
@@ -377,6 +390,14 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     {
                         // Detection drives subtitle stitching and the UI only; segmentation is language-independent.
                         emit(Event::DetectedLanguage(Some(language)));
+                    }
+                    Output::EndpointDraft {
+                        session: source_session,
+                        segment,
+                        speech_end,
+                        unfinished,
+                    } if !reset && source_session == active_session => {
+                        endpoint_draft = unfinished.then_some((segment, speech_end));
                     }
                     Output::Warning(code) => emit(Event::Running(
                         backend,
@@ -438,7 +459,10 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     {
                         emit(Event::Trace(trace));
                     }
-                    Output::Text(_) | Output::Trace(_) | Output::DetectedLanguage { .. } => {}
+                    Output::Text(_)
+                    | Output::Trace(_)
+                    | Output::DetectedLanguage { .. }
+                    | Output::EndpointDraft { .. } => {}
                 }
             }
             if result.is_err() {
@@ -473,6 +497,8 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 }
                 combined.clear();
                 last_audio_end = None;
+                last_voiced_at = None;
+                endpoint_draft = None;
                 idle_silence = core::IdleSilence::default();
                 recent_audio.clear();
                 visible_segment = 0;
@@ -534,7 +560,13 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 let observed_at = frame_end(audio_end, combined_len - (index + 1) * FRAME);
                 let rms = core::frame_rms(frame);
                 let audible = rms >= core::SILENT_RMS;
-                let (gain, input) = vad_input(frame, audible, &mut recent_audio, &mut vad_audio);
+                let (gain, input) = vad_input(
+                    frame,
+                    audible,
+                    speech_gate.active(),
+                    &mut recent_audio,
+                    &mut vad_audio,
+                );
                 let probabilities = if let Some(input) = input {
                     if vad.detect_speech(input).is_err() {
                         result = Err("asr_failed");
@@ -553,6 +585,16 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 let speech_frame =
                     speech_gate.update_with_onset(audible, probabilities, start_probability);
                 let speech = speech_frame.is_speech();
+                if speech {
+                    last_voiced_at = Some(observed_at);
+                }
+                // Only a stable tail from this audio window can extend its pause.
+                let unfinished_draft = endpoint_draft.is_some_and(|(segment, end)| {
+                    segment == segmenter.segment_id()
+                        && last_voiced_at.is_some_and(|latest| {
+                            latest.saturating_duration_since(end) <= ENDPOINT_DRAFT_AGE
+                        })
+                });
                 let mut turn_error = None;
                 let mut turn_score = None;
                 let final_audio = match smart_turn.as_mut() {
@@ -560,19 +602,22 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                         if speech {
                             turn.cancel();
                         }
-                        let audio =
-                            segmenter.push_pending(frame, speech_frame, observed_at, |audio| {
-                                match turn.poll(audio) {
-                                    Ok(probability) => {
-                                        turn_score = probability;
-                                        probability.map(|value| value >= TURN_THRESHOLD)
-                                    }
-                                    Err(error) => {
-                                        turn_error = Some(error);
-                                        Some(true)
-                                    }
+                        let audio = segmenter.push_pending_with_cue(
+                            frame,
+                            speech_frame,
+                            observed_at,
+                            unfinished_draft,
+                            |audio| match turn.poll(audio) {
+                                Ok(probability) => {
+                                    turn_score = probability;
+                                    probability.map(|value| value >= TURN_THRESHOLD)
                                 }
-                            });
+                                Err(error) => {
+                                    turn_error = Some(error);
+                                    Some(true)
+                                }
+                            },
+                        );
                         if audio.is_some() {
                             turn.cancel();
                         }
@@ -592,6 +637,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             segment: segmenter.segment_id(),
                             probability,
                             accepted: probability >= TURN_THRESHOLD,
+                            unfinished_draft,
                         },
                     }));
                 }
@@ -737,6 +783,7 @@ fn without_overlap<'a>(previous: &str, current: &'a str, language: &str) -> &'a 
 fn vad_input<'a>(
     frame: &[f32],
     audible: bool,
+    speech_active: bool,
     recent_audio: &mut Vec<f32>,
     vad_audio: &'a mut Vec<f32>,
 ) -> (f32, Option<&'a [f32]>) {
@@ -745,7 +792,7 @@ fn vad_input<'a>(
     if recent_audio.len() > FRAME * VAD_CONTEXT_FRAMES {
         recent_audio.drain(..FRAME);
     }
-    let gain = vad_gain(recent_audio);
+    let gain = vad_gain(recent_audio, speech_active);
     if !audible {
         // The energy gate already rejects this frame regardless of the model score.
         return (gain, None);
@@ -753,17 +800,6 @@ fn vad_input<'a>(
     vad_audio.clear();
     vad_audio.extend(recent_audio.iter().map(|sample| sample * gain));
     (gain, Some(vad_audio))
-}
-
-fn vad_gain(samples: &[f32]) -> f32 {
-    // Limit extra gain to quiet loopback audio. Moderate peaks return to the original cap,
-    // where extra amplification can make an instrumental background trigger speech.
-    let peak = samples
-        .iter()
-        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-    let quiet = ((VAD_REGULAR_PEAK - peak) / (VAD_REGULAR_PEAK - VAD_QUIET_PEAK)).clamp(0.0, 1.0);
-    let gain_cap = VAD_REGULAR_MAX_GAIN + quiet * (VAD_QUIET_MAX_GAIN - VAD_REGULAR_MAX_GAIN);
-    VAD_TARGET_PEAK / peak.clamp(VAD_TARGET_PEAK / gain_cap, VAD_TARGET_PEAK)
 }
 
 fn phase(finalized: bool) -> &'static str {
@@ -857,6 +893,24 @@ impl Drop for ActiveRecognition<'_> {
     }
 }
 
+fn detect_language(
+    last: &mut Option<(u64, String)>,
+    session: u64,
+    language: &str,
+    output: &mpsc::Sender<Output>,
+) {
+    if !last
+        .as_ref()
+        .is_some_and(|(seen_session, seen)| *seen_session == session && seen == language)
+    {
+        *last = Some((session, language.into()));
+        let _ = output.send(Output::DetectedLanguage {
+            session,
+            language: language.into(),
+        });
+    }
+}
+
 fn recognize(
     mut engine: Asr,
     (worker, models, model, mut backend): (&Path, &Path, AsrModel, Backend),
@@ -874,6 +928,8 @@ fn recognize(
     let mut last_draft = None::<(u64, u64, Text)>;
     let mut previous_final = None::<(u64, u64, String, String)>;
     let mut draft_prefix = DraftPrefix::default();
+    let mut unfinished = UnfinishedDraft::default();
+    let mut language_route = LanguageRoute::<Job<Text>>::default();
     let mut continuation = JapaneseContinuation::default();
     while !stop.load(Relaxed) {
         let mut send_text = |mut job: Job<Text>| {
@@ -885,6 +941,16 @@ fn recognize(
         if let Some(ready) = continuation.take_ready(session.load(Relaxed), Instant::now()) {
             send_text(ready);
         }
+        language_route.reset(session.load(Relaxed));
+        for ready in language_route.expire(Instant::now()) {
+            detect_language(
+                &mut last_detection,
+                ready.session,
+                &ready.data.language,
+                &output,
+            );
+            send_text(ready);
+        }
         let Some((mut job, _active)) = jobs.pop() else {
             thread::sleep(TICK);
             continue;
@@ -892,8 +958,12 @@ fn recognize(
         if !job.live(session) {
             continue;
         }
+        language_route.reset(job.session);
         let mut clock = job.clock.take();
         let is_final = clock.is_some();
+        if is_final {
+            unfinished.clear();
+        }
         let adjacent = previous_final.as_ref().filter(|(generation, segment, ..)| {
             job.data.overlap_samples > 0
                 && *generation == job.session
@@ -915,9 +985,40 @@ fn recognize(
             }));
         };
         report("working", None, None, None);
-        let mut publish = |result: Recognition, settled: bool| {
+        let mut publish = |result: Option<Recognition>, settled: bool| {
+            // Flush the timer even when the next ASR window is still decoding.
+            language_route.reset(session.load(Relaxed));
+            let timed_out = if result.is_none() && settled {
+                language_route.release()
+            } else {
+                language_route.expire(Instant::now())
+            };
+            for ready in timed_out {
+                detect_language(
+                    &mut last_detection,
+                    ready.session,
+                    &ready.data.language,
+                    &output,
+                );
+                send_text(ready);
+            }
+            let Some(result) = result else { return };
             if !job.live(session) {
                 return;
+            }
+            if settled && !is_final {
+                let cue = unfinished.observe(
+                    job.session,
+                    job.segment,
+                    result.language.as_deref().unwrap_or(""),
+                    &result.text,
+                );
+                let _ = output.send(Output::EndpointDraft {
+                    session: job.session,
+                    segment: job.segment,
+                    speech_end: job.data.speech_end,
+                    unfinished: cue,
+                });
             }
             let Some(language) = result.language else {
                 if settled {
@@ -925,17 +1026,8 @@ fn recognize(
                 }
                 return;
             };
-            if !last_detection
-                .as_ref()
-                .is_some_and(|(generation, last)| *generation == job.session && *last == language)
-            {
-                last_detection = Some((job.session, language.clone()));
-                let _ = output.send(Output::DetectedLanguage {
-                    session: job.session,
-                    language: language.clone(),
-                });
-            }
             if !SUPPORTED_LANGUAGES.contains(&language.as_str()) {
+                detect_language(&mut last_detection, job.session, &language, &output);
                 draft_prefix.clear();
                 if settled {
                     let _ = output.send(Output::Warning("unsupported_language"));
@@ -956,11 +1048,28 @@ fn recognize(
                 draft_prefix.clear();
                 return;
             }
+            let direct = matches!(language.as_str(), "zh" | "yue");
+            if !finalized && language_route.blocks_draft(direct, job.data.speech_ms, settled) {
+                return;
+            }
+            if !direct && finalized {
+                for ready in language_route.foreign(&language) {
+                    continuation.accept(
+                        ready,
+                        false,
+                        (job.data.speech_start, job.data.speech_end),
+                        Instant::now(),
+                        &mut send_text,
+                    );
+                }
+            }
+            if !direct || !finalized {
+                detect_language(&mut last_detection, job.session, &language, &output);
+            }
             if finalized {
                 final_transcript =
                     Some((job.session, job.segment, language.clone(), value.to_owned()));
             }
-            let direct = matches!(language.as_str(), "zh" | "yue");
             // Confirm foreign draft input before it reaches either translation engine.
             // The complete final and Chinese/Cantonese script conversion keep their original input.
             let value = if finalized || direct {
@@ -1004,29 +1113,45 @@ fn recognize(
             if let Some(clock) = &mut final_clock {
                 clock.recognized(decode_start, Instant::now());
             }
-            continuation.accept(
-                Job {
-                    session: job.session,
-                    segment: job.segment,
-                    revision: 0,
-                    draft_deadline: (!finalized).then(|| {
-                        job.draft_deadline
-                            .unwrap_or(decode_start + Duration::from_secs(4))
-                    }),
-                    clock: final_clock,
-                    data: text,
-                },
-                job.data.cut.forced(),
-                (job.data.speech_start, job.data.speech_end),
-                Instant::now(),
-                &mut send_text,
-            );
+            let recognized = Job {
+                session: job.session,
+                segment: job.segment,
+                revision: 0,
+                draft_deadline: (!finalized).then(|| {
+                    job.draft_deadline
+                        .unwrap_or(decode_start + Duration::from_secs(4))
+                }),
+                clock: final_clock,
+                data: text,
+            };
+            let now = Instant::now();
+            let speech = (job.data.speech_start, job.data.speech_end);
+            if finalized && direct {
+                for ready in language_route.direct(recognized, job.data.speech_ms, now) {
+                    detect_language(
+                        &mut last_detection,
+                        ready.session,
+                        &ready.data.language,
+                        &output,
+                    );
+                    continuation.accept(ready, false, speech, now, &mut send_text);
+                }
+            } else {
+                continuation.accept(
+                    recognized,
+                    job.data.cut.forced(),
+                    speech,
+                    now,
+                    &mut send_text,
+                );
+            }
         };
         let mut result = engine.decode(&job.data.samples, stop, |draft| publish(draft, false));
         if matches!(&result, Err(error) if *error != "asr_truncated")
             && backend == Backend::Gpu
             && !stop.load(Relaxed)
         {
+            publish(None, true);
             // Release GPU resources before attempting to restart on CPU.
             drop(engine);
             match Asr::start(worker, models, model, Acceleration::Cpu, stop) {
@@ -1071,7 +1196,7 @@ fn recognize(
                         text,
                     );
                 }
-                publish(result, true);
+                publish(Some(result), true);
             }
             Err("asr_truncated") if !stop.load(Relaxed) => {
                 report("error", elapsed, None, None);
@@ -1367,11 +1492,11 @@ mod tests {
         let mut vad_audio = Vec::new();
         let quiet = [0.00001; FRAME];
         let audible = core::frame_rms(&quiet) >= core::SILENT_RMS;
-        let (_, input) = vad_input(&quiet, audible, &mut recent_audio, &mut vad_audio);
+        let (_, input) = vad_input(&quiet, audible, false, &mut recent_audio, &mut vad_audio);
         assert!(input.is_none());
 
         let audible = [0.125; FRAME];
-        let (gain, input) = vad_input(&audible, true, &mut recent_audio, &mut vad_audio);
+        let (gain, input) = vad_input(&audible, true, false, &mut recent_audio, &mut vad_audio);
         let input = input.unwrap();
         assert_eq!(gain, 2.0);
         assert_eq!(&input[..FRAME], &[0.00002; FRAME]);
@@ -1384,7 +1509,7 @@ mod tests {
         let mut recent_audio = Vec::new();
         let mut vad_audio = Vec::new();
         let audible = core::frame_rms(&frame) >= core::SILENT_RMS;
-        let (gain, input) = vad_input(&frame, audible, &mut recent_audio, &mut vad_audio);
+        let (gain, input) = vad_input(&frame, audible, false, &mut recent_audio, &mut vad_audio);
 
         let input = input.expect("low-level speech must reach the VAD");
         assert_eq!(gain, VAD_QUIET_MAX_GAIN);
@@ -1394,11 +1519,14 @@ mod tests {
 
     #[test]
     fn ordinary_audio_retains_the_existing_vad_gain() {
-        let transition_gain = vad_gain(&[0.0028; FRAME]);
+        let transition_gain = vad_gain(&[0.0028; FRAME], false);
         assert!(transition_gain > VAD_REGULAR_MAX_GAIN && transition_gain < VAD_QUIET_MAX_GAIN);
-        assert_eq!(vad_gain(&[VAD_REGULAR_PEAK; FRAME]), VAD_REGULAR_MAX_GAIN);
-        assert_eq!(vad_gain(&[0.02; FRAME]), 4.0);
-        assert_eq!(vad_gain(&[0.125; FRAME]), 2.0);
+        assert_eq!(
+            vad_gain(&[VAD_REGULAR_PEAK; FRAME], false),
+            VAD_REGULAR_MAX_GAIN
+        );
+        assert_eq!(vad_gain(&[0.02; FRAME], false), 4.0);
+        assert_eq!(vad_gain(&[0.125; FRAME], false), 2.0);
     }
 
     #[test]

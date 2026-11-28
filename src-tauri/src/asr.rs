@@ -131,7 +131,7 @@ impl Asr {
             replies: Some(replies),
             next_id: 1,
         };
-        let ready = worker.receive(0, stop, Instant::now() + Duration::from_secs(75))?;
+        let ready = worker.receive(0, stop, Instant::now() + Duration::from_secs(75), || {})?;
         let backend = ready.backend.ok_or("asr_failed")?;
         let warning = match ready.warning.as_deref() {
             Some("gpu_unavailable") => Some("gpu_unavailable"),
@@ -145,7 +145,7 @@ impl Asr {
         &mut self,
         samples: &[f32],
         stop: &AtomicBool,
-        mut preview: impl FnMut(Recognition),
+        mut update: impl FnMut(Option<Recognition>),
     ) -> Result<Recognition, &'static str> {
         let id = self.next_id;
         self.next_id += 1;
@@ -155,7 +155,7 @@ impl Asr {
         // Must stay above the sidecar's 30 s HTTP timeout for a 15 s audio window.
         let deadline = Instant::now() + Duration::from_secs(35);
         loop {
-            let reply = self.receive(id, stop, deadline)?;
+            let reply = self.receive(id, stop, deadline, || update(None))?;
             let result = Recognition {
                 language: reply.language,
                 text: reply.text.unwrap_or_default(),
@@ -163,7 +163,7 @@ impl Asr {
             if reply.done {
                 return Ok(result);
             }
-            preview(result);
+            update(Some(result));
         }
     }
 
@@ -172,6 +172,7 @@ impl Asr {
         id: u64,
         stop: &AtomicBool,
         deadline: Instant,
+        mut on_wait: impl FnMut(),
     ) -> Result<Reply, &'static str> {
         let replies = self.replies.as_ref().ok_or("asr_failed")?;
         while !stop.load(Relaxed) && Instant::now() < deadline {
@@ -185,7 +186,7 @@ impl Asr {
                         _ => Err("asr_failed"),
                     };
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => on_wait(),
                 _ => break,
             }
         }

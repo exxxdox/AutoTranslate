@@ -122,6 +122,7 @@ pub const MAX_AUDIO: usize = 240_000;
 const LIMIT_OVERLAP: usize = 2 * 1_536;
 // Allow up to six more 96 ms frames after the regular silence threshold.
 pub const TURN_HOLD: usize = 6 * 1_536;
+const INCOMPLETE_TURN_HOLD: usize = 2 * 1_536;
 // Regular pauses use the same threshold in every language.
 pub const END_SILENCE: usize = 8_000;
 
@@ -180,6 +181,10 @@ pub fn frame_rms(samples: &[f32]) -> f32 {
 }
 
 impl SpeechGate {
+    pub fn active(&self) -> bool {
+        self.speaking
+    }
+
     #[cfg(test)]
     pub fn update(&mut self, samples: &[f32], probabilities: &[f32]) -> bool {
         self.update_with_onset(
@@ -267,7 +272,7 @@ pub struct Segmenter {
     last_preview: usize,
     speech_start: Option<Instant>,
     speech_end: Option<Instant>,
-    end_decision: Option<bool>,
+    end_decision: Option<(bool, usize)>,
     overlap_samples: usize,
 }
 
@@ -314,6 +319,17 @@ impl Segmenter {
         samples: &[f32],
         speech_frame: impl Into<SpeechFrame>,
         frame_end: Instant,
+        confirm_end: impl FnMut(&[f32]) -> Option<bool>,
+    ) -> Option<AudioJob> {
+        self.push_pending_with_cue(samples, speech_frame, frame_end, false, confirm_end)
+    }
+
+    pub fn push_pending_with_cue(
+        &mut self,
+        samples: &[f32],
+        speech_frame: impl Into<SpeechFrame>,
+        frame_end: Instant,
+        unfinished: bool,
         mut confirm_end: impl FnMut(&[f32]) -> Option<bool>,
     ) -> Option<AudioJob> {
         let speech_frame = speech_frame.into();
@@ -374,9 +390,16 @@ impl Segmenter {
             // Noise bursts shorter than the minimum speech length never reach transcription.
             if has_enough_speech {
                 // Pending requests can be polled without delaying the next audio frame.
-                let decision = self.end_decision.or_else(|| confirm_end(&self.audio));
+                let decision = self
+                    .end_decision
+                    .or_else(|| confirm_end(&self.audio).map(|accepted| (accepted, self.quiet)));
                 self.end_decision = decision;
-                if decision != Some(true) && self.quiet < END_SILENCE + TURN_HOLD {
+                // Text may briefly veto an acoustic acceptance without restarting the request or moving the cap.
+                let ready = decision.is_some_and(|(accepted, quiet_at_decision)| {
+                    accepted
+                        && (!unfinished || self.quiet >= quiet_at_decision + INCOMPLETE_TURN_HOLD)
+                });
+                if !ready && self.quiet < END_SILENCE + TURN_HOLD {
                     return None;
                 }
             }
@@ -874,6 +897,65 @@ mod tests {
                 segmenter.push_pending(&[0.0; 1536], false, now, |_| (frame == 7).then_some(true));
             assert_eq!(job.is_some(), frame == 7);
         }
+    }
+
+    #[test]
+    fn unfinished_draft_holds_a_confirmed_pause_for_two_frames() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        }
+        let mut polls = 0;
+        for frame in 1..=8 {
+            let job = segmenter.push_pending_with_cue(&[0.0; 1536], false, now, true, |_| {
+                polls += 1;
+                Some(true)
+            });
+            assert_eq!(job.is_some(), frame == 8);
+        }
+        assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn unfinished_draft_cannot_extend_the_existing_silence_cap() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        }
+        for frame in 1..=12 {
+            let job = segmenter.push_pending_with_cue(&[0.0; 1536], false, now, true, |_| {
+                (frame == 11).then_some(true)
+            });
+            assert_eq!(job.is_some(), frame == 12);
+        }
+    }
+
+    #[test]
+    fn speech_can_resume_during_the_unfinished_draft_hold() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        }
+        for _ in 0..6 {
+            assert!(
+                segmenter
+                    .push_pending_with_cue(&[0.0; 1536], false, now, true, |_| Some(true))
+                    .is_none()
+            );
+        }
+        assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        let mut polls = 0;
+        for frame in 1..=6 {
+            let job = segmenter.push_pending_with_cue(&[0.0; 1536], false, now, false, |_| {
+                polls += 1;
+                Some(true)
+            });
+            assert_eq!(job.is_some(), frame == 6);
+        }
+        assert_eq!(polls, 1);
     }
 
     #[test]

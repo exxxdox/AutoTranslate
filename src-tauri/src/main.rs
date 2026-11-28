@@ -5,8 +5,10 @@ mod audio;
 mod commands;
 mod core;
 mod draft;
+mod endpoint;
 mod japanese;
 mod job;
+mod language_route;
 mod lifecycle;
 mod models;
 mod pipeline;
@@ -15,6 +17,7 @@ mod timing;
 mod translation;
 mod tray;
 mod usage;
+mod vad_gain;
 mod worker;
 
 use asr::{Acceleration, AsrModel, Backend};
