@@ -118,9 +118,10 @@ pub const MIN_SPEECH: usize = 2_400;
 pub const PREVIEW_INTERVAL: usize = 12_800;
 pub const LONG_PHRASE: usize = 128_000;
 pub const MAX_AUDIO: usize = 240_000;
-// Six 96 ms frames give Smart Turn one extra chance to reject a mid-sentence pause.
+const LIMIT_OVERLAP: usize = 2 * 1_536;
+// Allow up to six more 96 ms frames after the regular silence threshold.
 pub const TURN_HOLD: usize = 6 * 1_536;
-// One pause threshold for every language: Smart Turn decides whether a pause ends a sentence.
+// Regular pauses use the same threshold in every language.
 pub const END_SILENCE: usize = 8_000;
 
 pub fn samples_to_ms(samples: usize) -> usize {
@@ -219,6 +220,7 @@ pub struct AudioJob {
     pub speech_start: Instant,
     pub speech_end: Instant,
     pub samples: Vec<f32>,
+    pub overlap_samples: usize,
     pub cut: Cut,
 }
 
@@ -256,7 +258,7 @@ pub struct Segmenter {
     speech_start: Option<Instant>,
     speech_end: Option<Instant>,
     end_decision: Option<bool>,
-    limit_continuation: bool,
+    overlap_samples: usize,
 }
 
 impl Segmenter {
@@ -280,19 +282,19 @@ impl Segmenter {
         &mut self,
         samples: &[f32],
         speech: impl Into<SpeechFrame>,
-        observed_at: Instant,
+        frame_end: Instant,
     ) -> Option<AudioJob> {
-        self.push_gated(samples, speech, observed_at, |_| true)
+        self.push_gated(samples, speech, frame_end, |_| true)
     }
 
     pub fn push_gated(
         &mut self,
         samples: &[f32],
         speech_frame: impl Into<SpeechFrame>,
-        observed_at: Instant,
+        frame_end: Instant,
         mut confirm_end: impl FnMut(&[f32]) -> bool,
     ) -> Option<AudioJob> {
-        self.push_pending(samples, speech_frame, observed_at, |audio| {
+        self.push_pending(samples, speech_frame, frame_end, |audio| {
             Some(confirm_end(audio))
         })
     }
@@ -301,7 +303,7 @@ impl Segmenter {
         &mut self,
         samples: &[f32],
         speech_frame: impl Into<SpeechFrame>,
-        observed_at: Instant,
+        frame_end: Instant,
         mut confirm_end: impl FnMut(&[f32]) -> Option<bool>,
     ) -> Option<AudioJob> {
         let speech_frame = speech_frame.into();
@@ -310,7 +312,9 @@ impl Segmenter {
             self.end_decision = None;
         }
         if self.audio.is_empty() && !speech {
-            self.limit_continuation = false;
+            if std::mem::take(&mut self.overlap_samples) > 0 {
+                self.preroll.clear();
+            }
             self.preroll.extend_from_slice(samples);
             // 300 ms covers the two-frame start delay plus VAD latency without clipping onsets.
             if self.preroll.len() > PRE_ROLL {
@@ -321,7 +325,7 @@ impl Segmenter {
         // Onset confirmation covers the previous frame, already buffered as quiet audio.
         let onset_samples = if matches!(speech_frame, SpeechFrame::Onset) {
             samples.len().min(if self.audio.is_empty() {
-                self.preroll.len()
+                self.preroll.len().saturating_sub(self.overlap_samples)
             } else {
                 self.quiet
             })
@@ -332,42 +336,45 @@ impl Segmenter {
             self.audio.append(&mut self.preroll);
             self.segment += 1;
             self.last_preview = 0;
-            self.speech_start = Some(
-                observed_at
-                    .checked_sub(Duration::from_millis(samples_to_ms(onset_samples) as u64))
-                    .unwrap_or(observed_at),
+            // The capture clock labels the end of the frame, including both frames at a confirmed onset.
+            let onset_duration = Duration::from_nanos(
+                (samples.len() + onset_samples) as u64 * 1_000_000_000 / SAMPLE_RATE as u64,
             );
+            self.speech_start = Some(frame_end.checked_sub(onset_duration).unwrap_or(frame_end));
         }
         self.audio.extend_from_slice(samples);
         if speech {
             self.voiced += samples.len() + onset_samples;
-            self.speech_end = Some(observed_at);
+            self.speech_end = Some(frame_end);
             self.quiet = 0;
         } else {
             self.quiet += samples.len();
         }
-        let short_pause_in_long_phrase = self.audio.len().saturating_sub(self.quiet) >= LONG_PHRASE
+        let short_pause_in_long_phrase = self
+            .audio
+            .len()
+            .saturating_sub(self.quiet + self.overlap_samples)
+            >= LONG_PHRASE
             && self.quiet >= TRAILING_PAD;
         let over_limit = self.audio.len() + samples.len() > MAX_AUDIO;
-        let has_enough_speech = self.voiced >= MIN_SPEECH || self.limit_continuation;
+        let has_enough_speech = self.voiced >= MIN_SPEECH || self.overlap_samples > 0;
         let cut = if over_limit {
             Cut::Limit
-        } else if self.quiet >= END_SILENCE {
+        } else if short_pause_in_long_phrase || self.quiet >= END_SILENCE {
             // Noise bursts shorter than the minimum speech length never reach transcription.
-            if !has_enough_speech {
-                Cut::Silence
-            } else {
+            if has_enough_speech {
                 // Pending requests can be polled without delaying the next audio frame.
                 let decision = self.end_decision.or_else(|| confirm_end(&self.audio));
                 self.end_decision = decision;
-                if decision == Some(true) || self.quiet >= END_SILENCE + TURN_HOLD {
-                    Cut::Silence
-                } else {
+                if decision != Some(true) && self.quiet < END_SILENCE + TURN_HOLD {
                     return None;
                 }
             }
-        } else if short_pause_in_long_phrase {
-            Cut::LongPause
+            if short_pause_in_long_phrase {
+                Cut::LongPause
+            } else {
+                Cut::Silence
+            }
         } else {
             return None;
         };
@@ -385,14 +392,21 @@ impl Segmenter {
         let speech_start = self.speech_start.take()?;
         let speech_end = self.speech_end.take()?;
         self.quiet = 0;
-        // A short tail immediately following a continuous limit cut belongs to the same utterance.
-        self.limit_continuation = matches!(cut, Cut::Limit) && speech;
+        let overlap_samples = std::mem::take(&mut self.overlap_samples);
+        if matches!(cut, Cut::Limit) && speech {
+            // Keep acoustic context across a split word without attributing it to the new segment.
+            let overlap = LIMIT_OVERLAP.min(audio.len());
+            self.preroll
+                .extend_from_slice(&audio[audio.len() - overlap..]);
+            self.overlap_samples = overlap;
+        }
         has_enough_speech.then_some(AudioJob {
             segment: self.segment,
             speech_ms: samples_to_ms(voiced) as u64,
             speech_start,
             speech_end,
             samples: audio,
+            overlap_samples,
             cut,
         })
     }
@@ -410,6 +424,7 @@ impl Segmenter {
             speech_start: self.speech_start?,
             speech_end,
             samples: self.audio.clone(),
+            overlap_samples: self.overlap_samples,
             cut: Cut::Preview,
         })
     }
@@ -428,18 +443,22 @@ mod tests {
         let quiet = [0.0; 1536];
         for frame in 0..2 {
             let speech = gate.update_with_onset(true, &[0.9; 3]);
-            let observed_at = now + Duration::from_millis(frame * 96);
-            assert!(segmenter.push(&voice, speech, observed_at).is_none());
+            let frame_end = now + Duration::from_millis((frame + 1) * 96);
+            assert!(segmenter.push(&voice, speech, frame_end).is_none());
         }
         let job = (2..8)
             .find_map(|frame| {
                 let speech = gate.update_with_onset(false, &[0.0; 3]);
-                segmenter.push(&quiet, speech, now + Duration::from_millis(frame * 96))
+                segmenter.push(
+                    &quiet,
+                    speech,
+                    now + Duration::from_millis((frame + 1) * 96),
+                )
             })
             .expect("confirmed response");
         assert_eq!(job.speech_ms, 192);
         assert_eq!(job.speech_start, now);
-        assert_eq!(job.speech_end, now + Duration::from_millis(96));
+        assert_eq!(job.speech_end, now + Duration::from_millis(192));
         assert_eq!(job.samples.len(), voice.len() * 2 + TRAILING_PAD);
     }
 
@@ -486,13 +505,52 @@ mod tests {
             .find_map(|_| segmenter.push(&voice, true, now))
             .expect("continuous speech reaches the limit");
         assert!(matches!(first.cut, Cut::Limit));
-        assert!(segmenter.push(&voice, true, now).is_none());
+        let next_frame_end = now + Duration::from_millis(96);
+        assert!(segmenter.push(&[0.1; 1536], true, next_frame_end).is_none());
         let tail = (0..6)
-            .find_map(|_| segmenter.push(&quiet, false, now))
+            .find_map(|frame| {
+                segmenter.push(
+                    &quiet,
+                    false,
+                    next_frame_end + Duration::from_millis(96 * (frame + 1)),
+                )
+            })
             .expect("the continuation is transcribed");
         assert_eq!(tail.segment, first.segment + 1);
         assert_eq!(tail.speech_ms, 96);
-        assert_eq!(tail.samples.len(), voice.len() + TRAILING_PAD);
+        assert_eq!(tail.speech_start, first.speech_end);
+        assert_eq!(tail.speech_end, next_frame_end);
+        assert_eq!(first.overlap_samples, 0);
+        assert_eq!(tail.overlap_samples, 2 * voice.len());
+        assert_eq!(tail.samples.len(), 3 * voice.len() + TRAILING_PAD);
+        assert_eq!(
+            &tail.samples[..tail.overlap_samples],
+            &first.samples[first.samples.len() - tail.overlap_samples..]
+        );
+        assert_eq!(tail.samples[tail.overlap_samples], 0.1);
+    }
+
+    #[test]
+    fn silence_after_a_limit_cut_discards_audio_overlap() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        let voice = [0.05; 1536];
+        let quiet = [0.0; 1536];
+        let first = (0..160)
+            .find_map(|_| segmenter.push(&voice, true, now))
+            .expect("continuous speech reaches the limit");
+        assert!(matches!(first.cut, Cut::Limit));
+        for _ in 0..12 {
+            assert!(segmenter.push(&quiet, false, now).is_none());
+        }
+        for _ in 0..2 {
+            assert!(segmenter.push(&[0.1; 1536], true, now).is_none());
+        }
+        let next = (0..6)
+            .find_map(|_| segmenter.push(&quiet, false, now))
+            .expect("the next independent segment is transcribed");
+        assert_eq!(next.overlap_samples, 0);
+        assert!(!next.samples.contains(&0.05));
     }
 
     #[test]
@@ -684,6 +742,46 @@ mod tests {
         let job = segmenter.push(&[0.0; 1536], false, now).unwrap();
         assert_eq!(job.speech_ms, 8064);
         assert_eq!(job.samples.len(), 84 * 1536 + 3200);
+    }
+
+    #[test]
+    fn smart_turn_can_accept_a_short_pause_in_a_long_segment() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..84 {
+            assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        }
+        let mut polls = 0;
+        for frame in 1..=4 {
+            let job = segmenter.push_pending(&[0.0; 1536], false, now, |_| {
+                polls += 1;
+                (frame == 4).then_some(true)
+            });
+            assert_eq!(job.is_some(), frame == 4);
+            if let Some(job) = job {
+                assert!(matches!(job.cut, Cut::LongPause));
+            }
+        }
+        assert_eq!(polls, 2);
+    }
+
+    #[test]
+    fn a_rejected_short_pause_is_not_resubmitted_and_still_has_a_deadline() {
+        let mut segmenter = Segmenter::default();
+        let now = Instant::now();
+        for _ in 0..84 {
+            assert!(segmenter.push(&[0.05; 1536], true, now).is_none());
+        }
+        let mut polls = 0;
+        for frame in 1..=12 {
+            let job = segmenter.push_pending(&[0.0; 1536], false, now, |_| {
+                assert_eq!(frame, 3);
+                polls += 1;
+                Some(false)
+            });
+            assert_eq!(job.is_some(), frame == 12);
+        }
+        assert_eq!(polls, 1);
     }
 
     #[test]

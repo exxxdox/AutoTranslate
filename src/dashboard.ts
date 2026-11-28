@@ -30,7 +30,7 @@ export function pipelineSteps(locale: Locale, running: boolean, trace: Trace, co
   const t = copy[locale]
   const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 })
   const activeTrace: Trace = running ? trace : { session: trace.session }
-  const { audio, turn, segment, recognition, translation, dispatch } = activeTrace
+  const { audio, turn, segment, recognition, translation, dispatch, loss } = activeTrace
   const waiting = { state: 'idle', label: 'stepWaiting', detail: '—' } as const
   const fragment = (step: { segment: number; phase: 'draft' | 'final' }) =>
     `#${step.segment} ${t[step.phase === 'draft' ? 'draftPhase' : 'finalPhase']}`
@@ -38,8 +38,12 @@ export function pipelineSteps(locale: Locale, running: boolean, trace: Trace, co
     step ? { state: step.state, label: stageStates[step.state], detail: fragment(step) } : waiting
   const format = config ? `${number.format(config.sampleRate / 1000)} kHz · ${config.channels === 1 ? t.mono : config.channels}` : '—'
   const cut = segment ? { state: 'done', label: cuts[segment.cut], detail: fragment(segment) } as const : waiting
+  const dropped = (count: number) => `${t.droppedFinals} · ${number.format(count)}`
   return {
-    capture: running ? { state: 'done', label: 'stepMonitoring', detail: format } : { ...waiting, detail: format },
+    capture: running ? {
+      state: 'done', label: 'stepMonitoring', detail: format,
+      ...(loss?.captureMs && { note: `${t.droppedAudio} · ${number.format(loss.captureMs)} ms` }),
+    } : { ...waiting, detail: format },
     vadStation: audio ? {
       state: audio.speech ? 'working' : 'idle', label: audio.speech ? 'stepSpeech' : 'stepQuiet',
       detail: `${number.format(audio.probability * 100)}%`,
@@ -53,8 +57,12 @@ export function pipelineSteps(locale: Locale, running: boolean, trace: Trace, co
       state: 'working', label: 'stepBuffering', detail: `${number.format(audio.bufferedMs)} ms`,
       ...(segment && { note: `${t.lastCut} ${cut.detail}` }),
     } : cut,
-    asrStation: inference(recognition),
-    translationStation: translation ? { ...inference(translation), note: routeNames[translation.route] } : waiting,
+    asrStation: { ...inference(recognition), ...(loss?.recognitionFinals && { note: dropped(loss.recognitionFinals) }) },
+    translationStation: {
+      ...inference(translation),
+      note: [translation && routeNames[translation.route], loss?.translationFinals && dropped(loss.translationFinals)]
+        .filter(Boolean).join(' · '),
+    },
     outputStation: dispatch ? { state: 'done', label: 'stepSent', detail: fragment(dispatch) } : waiting,
   }
 }
@@ -268,7 +276,7 @@ export function bindDashboard(root: HTMLElement) {
   }
 
   function pulse(event: PipelineEvent) {
-    if (event.kind === 'audio' || event.kind === 'reset' || root.hidden || reduceMotion.matches) return
+    if (event.kind === 'audio' || event.kind === 'reset' || event.kind === 'loss' || root.hidden || reduceMotion.matches) return
     const station: Record<typeof event.kind, Station> = {
       turn: 'smartTurnLive', segment: 'segmentStation', recognition: 'asrStation',
       translation: 'translationStation', dispatch: 'outputStation',

@@ -5,6 +5,14 @@ import { defaults, gpuDraftInstallNotice, modelDownloadState, setSubtitleStyle }
 import { applyTrace, emptyTrace } from '../src/trace.ts'
 import { pipelineSteps } from '../src/dashboard.ts'
 
+test('the dashboard identifies which stage dropped audio or a final', () => {
+  const trace = applyTrace(emptyTrace, { kind: 'loss', session: 2, captureMs: 250, recognitionFinals: 1, translationFinals: 2 })
+  const stations = pipelineSteps('en', true, trace, null)
+  assert.equal(stations.capture.note, 'Dropped audio · 250 ms')
+  assert.equal(stations.asrStation.note, 'Dropped finals · 1')
+  assert.equal(stations.translationStation.note, 'Dropped finals · 2')
+})
+
 test('the dashboard preserves the latest cut and each worker’s current segment while new audio buffers', () => {
   const steps = pipelineSteps('en', true, {
     session: 2,

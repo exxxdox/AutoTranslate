@@ -3,15 +3,72 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use wasapi::{Device, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 const SPEAKER_FRONT_CENTER: u32 = 0x4;
 const IDLE_PAUSE: Duration = Duration::from_millis(600);
 const ENDPOINT_CHECK: Duration = Duration::from_millis(500);
 
 pub enum CaptureEvent {
-    Samples(Vec<f32>),
+    Samples(Vec<f32>, Instant),
     Idle(Duration),
     Discontinuity,
+}
+
+pub(crate) fn sample_duration(samples: usize) -> Duration {
+    Duration::from_nanos(samples as u64 * 1_000_000_000 / SAMPLE_RATE as u64)
+}
+
+#[derive(Default)]
+struct PacketClock {
+    anchor: Option<(u64, Instant)>,
+    last_end: Option<Instant>,
+}
+
+impl PacketClock {
+    fn start() -> Self {
+        let mut frequency = 0;
+        let mut counter = 0;
+        // WASAPI reports QPC in 100 ns units. Pair it with Instant before reading the first packet.
+        let anchor = unsafe {
+            QueryPerformanceFrequency(&mut frequency)
+                .and_then(|_| QueryPerformanceCounter(&mut counter))
+                .ok()
+        }
+        .filter(|_| frequency > 0 && counter >= 0)
+        .map(|_| {
+            (
+                (counter as u128 * 10_000_000 / frequency as u128) as u64,
+                Instant::now(),
+            )
+        });
+        Self {
+            anchor,
+            last_end: None,
+        }
+    }
+
+    fn end(&mut self, ticks: u64, valid: bool, frames: usize, received: Instant) -> Instant {
+        let duration = sample_duration(frames);
+        let fallback = self.last_end.unwrap_or(received - duration);
+        let begin = if valid {
+            let (epoch, start) = *self.anchor.get_or_insert((ticks, fallback));
+            let offset = Duration::from_nanos(ticks.abs_diff(epoch).saturating_mul(100));
+            let measured = if ticks >= epoch {
+                start.checked_add(offset)
+            } else {
+                start.checked_sub(offset)
+            };
+            let measured = measured.unwrap_or(fallback);
+            self.last_end
+                .map_or(measured, |previous| measured.max(previous))
+        } else {
+            fallback
+        };
+        let end = begin + duration;
+        self.last_end = Some(end);
+        end
+    }
 }
 
 struct ComApartment;
@@ -126,6 +183,7 @@ fn stream_endpoint(
 
     let result = (|| {
         let mut last_packet = None;
+        let mut packet_clock = PacketClock::start();
         let mut next_endpoint_check = Instant::now() + ENDPOINT_CHECK;
         while !stop.load(Ordering::Acquire) {
             // Timeout also wakes the loop for device changes and when playback is idle.
@@ -147,12 +205,22 @@ fn stream_endpoint(
                     break;
                 }
                 let samples = mono_pcm(&bytes, frames as usize, info.flags.silent);
+                let received = Instant::now();
                 // Idle silence can carry repeated WASAPI glitch flags after playback stops.
                 if info.flags.data_discontinuity && samples.iter().any(|sample| *sample != 0.0) {
                     on_packet(CaptureEvent::Discontinuity);
                 }
-                on_packet(CaptureEvent::Samples(samples));
-                last_packet = Some(Instant::now());
+                if info.flags.timestamp_error && idle_duration(last_packet, received).is_some() {
+                    packet_clock.last_end = None;
+                }
+                let end = packet_clock.end(
+                    info.timestamp,
+                    !info.flags.timestamp_error,
+                    frames as usize,
+                    received,
+                );
+                on_packet(CaptureEvent::Samples(samples, end));
+                last_packet = Some(received);
             }
             if !stop.load(Ordering::Acquire)
                 && let Some(elapsed) = idle_duration(last_packet, Instant::now())
@@ -194,6 +262,21 @@ fn mono_pcm(raw: &[u8], frames: usize, silent: bool) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_timing_uses_device_spacing_when_packets_arrive_in_a_burst() {
+        let now = Instant::now();
+        let mut clock = PacketClock {
+            anchor: Some((2_920_000, now)),
+            last_end: None,
+        };
+        let first = clock.end(1_000_000, true, 1_536, now);
+        let second = clock.end(1_960_000, true, 1_536, now);
+        let fallback = clock.end(0, false, 1_536, now);
+        assert_eq!(second.duration_since(first), Duration::from_millis(96));
+        assert_eq!(second, now);
+        assert_eq!(fallback.duration_since(second), Duration::from_millis(96));
+    }
 
     #[test]
     fn decodes_only_the_packet_frames_and_bounds_invalid_samples() {

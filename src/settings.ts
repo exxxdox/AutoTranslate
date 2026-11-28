@@ -230,7 +230,7 @@ export async function renderSettings(root: HTMLElement, desktop: boolean) {
     const active = status.state === 'starting' || status.state === 'running'
     statusLine.textContent = !desktop ? message('browserOnly') : errorCode ? errorText : message(status.state)
     const degraded = !actionError && (
-      errorCode === 'gpu_unavailable' || errorCode === 'gpu_fallback' || errorCode === 'smart_turn_unavailable')
+      errorCode === 'gpu_unavailable' || errorCode === 'gpu_fallback' || errorCode === 'smart_turn_unavailable' || errorCode === 'asr_truncated')
     statusLine.dataset.state = errorCode && !degraded ? 'error' : status.state
     backendLine.hidden = !status.backend
     backendLine.textContent = status.backend ? message(status.backend === 'gpu' ? 'backendGpu' : 'backendCpu') : ''

@@ -34,6 +34,16 @@ LANGUAGE_TAG = '<asr_text>'
 # A 15 s mono WAV is about 640 KiB of base64, so the old 10 s envelope is too small.
 MAX_REQUEST = 1_500_000
 MAX_RUNTIME_SIZE = 160 * 1024 * 1024
+CONTEXT_TOKENS = 2048
+# Leave room for the audio prompt even with the larger retry budget.
+COMPLETION_BUDGETS = (192, 384)
+HTTP_TIMEOUT_SECONDS = 30
+# Leave time for the worker to frame its reply before Rust's 35 s receive deadline.
+RETRY_DEADLINE_SECONDS = 32
+
+
+class TruncatedTranscript(ValueError):
+    pass
 
 
 def language_code(prefix):
@@ -63,7 +73,10 @@ def transcription_updates(events):
         choices = event.get('choices')
         if not choices:
             continue
-        delta = choices[0].get('delta') or {}
+        choice = choices[0]
+        if choice.get('finish_reason') == 'length':
+            raise TruncatedTranscript('Qwen reached its completion limit')
+        delta = choice.get('delta') or {}
         piece = delta.get('content') or ''
         reasoning += delta.get('reasoning_content') or ''
         if parsing_prefix:
@@ -219,7 +232,7 @@ def start_server(executable, weights, projector=None, *, backend):
     # The request is private to this process and shared with no remote host.
     thread_count = str(max(1, min(8, os.cpu_count() or 4)))
     args = [str(executable), '-m', str(weights), '--host', '127.0.0.1',
-            '--port', str(port), '--api-key', token, '-np', '1', '-c', '2048', '-t', thread_count,
+            '--port', str(port), '--api-key', token, '-np', '1', '-c', str(CONTEXT_TOKENS), '-t', thread_count,
             '--offline', '--no-ui', '--device', 'Vulkan0' if backend == 'gpu' else 'none',
             '-ngl', '99' if backend == 'gpu' else '0']
     if projector is not None:
@@ -249,23 +262,52 @@ def start_server(executable, weights, projector=None, *, backend):
         process.wait()
 
 
+def retry_events(response, socket, deadline):
+    # HTTP socket timeouts reset on each read. Bound an active retry as well as a stalled one.
+    for line in response:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('Qwen retry deadline elapsed')
+        if socket is not None:
+            socket.settimeout(remaining)
+        yield line
+
+
 def transcribe(server, audio):
     port, token = server
-    body = json.dumps({
-        'stream': True, 'reasoning_format': 'none', 'temperature': 0, 'max_tokens': 192,
-        'messages': [{'role': 'user', 'content': [
-            {'type': 'input_audio', 'input_audio': {'data': audio, 'format': 'wav'}},
-        ]}],
-    })
-    # A 15 s window can exceed the old 15 s HTTP budget on the high CPU preset.
-    with contextlib.closing(http.client.HTTPConnection('127.0.0.1', port, timeout=30)) as connection:
-        connection.request('POST', '/v1/chat/completions', body, headers={
-            'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
+    retry_deadline = time.monotonic() + RETRY_DEADLINE_SECONDS
+    for attempt, budget in enumerate(COMPLETION_BUDGETS):
+        body = json.dumps({
+            'stream': True, 'reasoning_format': 'none', 'temperature': 0, 'max_tokens': budget,
+            'messages': [{'role': 'user', 'content': [
+                {'type': 'input_audio', 'input_audio': {'data': audio, 'format': 'wav'}},
+            ]}],
         })
-        with connection.getresponse() as response:
-            if response.status != 200:
-                raise OSError('Qwen request failed')
-            yield from transcription_updates(response)
+        timeout = min(HTTP_TIMEOUT_SECONDS, retry_deadline - time.monotonic())
+        if timeout <= 0:
+            raise TruncatedTranscript('Qwen completion limit reached after the retry deadline')
+        try:
+            with contextlib.closing(http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)) as connection:
+                connection.request('POST', '/v1/chat/completions', body, headers={
+                    'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
+                })
+                socket = connection.sock
+                with connection.getresponse() as response:
+                    if response.status != 200:
+                        raise OSError('Qwen request failed')
+                    lines = response if attempt == 0 else retry_events(response, socket, retry_deadline)
+                    for update in transcription_updates(lines):
+                        # A restarted stream would overwrite existing drafts with earlier prefixes.
+                        if attempt == 0 or update[2]:
+                            yield update
+            return
+        except TruncatedTranscript:
+            if budget == COMPLETION_BUDGETS[-1]:
+                raise
+        except TimeoutError as error:
+            if attempt == 0:
+                raise
+            raise TruncatedTranscript('Qwen retry timed out') from error
 
 
 def write_frame(outgoing, **frame):
@@ -293,6 +335,8 @@ def serve(incoming, outgoing, recognize):
                 raise ValueError('Expected the WAV envelope')
             for language, text, done in recognize(audio):
                 write_frame(outgoing, id=request_id, language=language, text=text, done=done)
+        except TruncatedTranscript:
+            write_frame(outgoing, id=request_id, error='asr_truncated', done=True)
         except (OSError, ValueError, http.client.HTTPException):
             write_frame(outgoing, id=request_id, error='asr_failed', done=True)
 

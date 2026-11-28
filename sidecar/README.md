@@ -12,9 +12,9 @@
 
 设置页用 `--model-status <模型根目录>` 查询每组已安装文件数，下载时用 `--prepare-models <模型根目录> --model-group <组名>` 指定单组。组名包括 `vad`、`smartTurn`、`recognition`、`runtime`、`gpuRuntime`、`liveTranslation` 和 `finalTranslation`。
 
-识别模式通过 `--qwen-asr <模型根目录>` 启动，使用与应用相同的档位和加速设置。工作进程启动已校验的本地 llama.cpp CPU 或 Vulkan 运行时，经回环接口接收生成 token，再将识别到的语言和迄今完整的转写作为 JSON Lines 返回给 Rust。旧 Whisper 文件不会被自动删除。
+识别模式通过 `--qwen-asr <模型根目录>` 启动，使用与应用相同的档位和加速设置。工作进程启动已校验的本地 llama.cpp CPU 或 Vulkan 运行时，经回环接口接收生成 token，再将识别到的语言和迄今完整的转写作为 JSON Lines 返回给 Rust。检测到生成长度上限时，在剩余时间内扩大 token 预算重试一次。仍未完成时返回 `asr_truncated`，工作进程继续接收后续请求。旧 Whisper 文件不会被自动删除。
 
-切段门控通过 `--smart-turn <模型根目录>` 启动。工作进程校验 `smart-turn-v3.2-cpu.onnx`，用 ONNX Runtime CPU 计算“这句话是否说完”的概率；Rust 在静音门限处询问一次，低于 0.5 时最多再等六个 96 ms 帧。模型缺失或推理失败时回退现有固定静音门限。
+切段门控通过 `--smart-turn <模型根目录>` 启动。工作进程校验 `smart-turn-v3.2-cpu.onnx`，用 ONNX Runtime CPU 计算语句结束的概率。Rust 在普通静音门限或长段短停顿处询问一次。低于 0.5 时可延长到约 1.15 秒静音。模型缺失或推理失败时回退到相应的固定门限。
 
 ## 模型来源与署名
 

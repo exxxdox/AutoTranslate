@@ -39,6 +39,7 @@ export type PipelineEvent = { session: number } & (
   | ({ kind: 'recognition' } & Inference)
   | ({ kind: 'translation'; route: 'passthrough' | 'argos' | 'hyMt' | 'hyMtVulkan' } & Inference)
   | ({ kind: 'dispatch' } & Segment)
+  | { kind: 'loss'; captureMs: number; recognitionFinals: number; translationFinals: number }
 )
 
 type Step<K> = Extract<PipelineEvent, { kind: K }>
@@ -53,6 +54,7 @@ export type Trace = {
   translation?: Step<'translation'>
   translationResult?: Step<'translation'>
   dispatch?: Step<'dispatch'>
+  loss?: Step<'loss'>
 }
 
 export const emptyTrace: Trace = { session: 0 }

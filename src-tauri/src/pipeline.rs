@@ -155,6 +155,11 @@ pub enum TraceData {
         segment: u64,
         phase: &'static str,
     },
+    Loss {
+        capture_ms: usize,
+        recognition_finals: usize,
+        translation_finals: usize,
+    },
 }
 
 fn trace_text(text: &str) -> Option<String> {
@@ -182,7 +187,7 @@ struct Packet {
 impl Packet {
     fn audio_samples(&self) -> usize {
         match &self.event {
-            CaptureEvent::Samples(samples) => samples.len(),
+            CaptureEvent::Samples(samples, _) => samples.len(),
             CaptureEvent::Idle(_) | CaptureEvent::Discontinuity => 0,
         }
     }
@@ -236,6 +241,8 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
     let queued_audio_samples = AtomicUsize::new(0);
     let dropped_audio_samples = AtomicUsize::new(0);
     let overrun_backlog = AtomicUsize::new(0);
+    let recognition_drops = AtomicUsize::new(0);
+    let translation_drops = AtomicUsize::new(0);
     let mut active_session = session.load(Relaxed);
 
     thread::scope(|scope| {
@@ -256,7 +263,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             generation.fetch_add(1, Relaxed);
                             return;
                         }
-                        CaptureEvent::Samples(_) => {
+                        CaptureEvent::Samples(..) => {
                             idle_complete = false;
                             false
                         }
@@ -300,8 +307,8 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         });
         let output = output_tx.clone();
         let source = (worker, model_dir, asr_model, backend);
-        let queues = (&asr_jobs, &translation_jobs);
-        scope.spawn(move || recognize(engine, source, queues.0, queues.1, stop, session, output));
+        let queues = (&asr_jobs, &translation_jobs, &translation_drops);
+        scope.spawn(move || recognize(engine, source, queues, stop, session, output));
         scope.spawn(|| {
             translate(
                 translator,
@@ -324,7 +331,10 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         let mut visible_segment = 0;
         let mut last_audio_trace = None::<Instant>;
         let mut last_capture_loss = None::<Instant>;
+        let mut reported_loss = (0, 0, 0);
+        let mut capture_loss_samples = 0;
         let mut combined = Vec::new();
+        let mut last_audio_end = None;
         let mut idle_silence = core::IdleSilence::default();
         let mut recent_audio = Vec::with_capacity(FRAME * (VAD_CONTEXT_FRAMES + 1));
         let mut vad_audio = Vec::with_capacity(FRAME * VAD_CONTEXT_FRAMES);
@@ -337,6 +347,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
             {
                 last_capture_loss = Some(now);
                 let dropped = dropped_audio_samples.swap(0, Relaxed);
+                capture_loss_samples += dropped;
                 let queued = overrun_backlog
                     .swap(0, Relaxed)
                     .max(queued_audio_samples.load(Relaxed));
@@ -453,17 +464,35 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     turn.cancel();
                 }
                 combined.clear();
+                last_audio_end = None;
                 idle_silence = core::IdleSilence::default();
                 recent_audio.clear();
                 visible_segment = 0;
                 last_audio_trace = None;
-                *asr_jobs.pending.lock().unwrap() = Queue::new(QUEUE_CAPACITY);
-                *translation_jobs.lock().unwrap() = Queue::new(QUEUE_CAPACITY);
+                recognition_drops.fetch_add(discard_pending(&asr_jobs.pending), Relaxed);
+                translation_drops.fetch_add(discard_pending(&translation_jobs), Relaxed);
                 emit(Event::DetectedLanguage(None));
                 emit(Event::Subtitle(Subtitle::clear(active_session, 0), None));
                 emit(Event::Trace(Trace {
                     session: active_session,
                     data: TraceData::Reset,
+                }));
+            }
+            let loss = (
+                samples_to_ms(capture_loss_samples),
+                recognition_drops.load(Relaxed),
+                translation_drops.load(Relaxed),
+            );
+            // A capture reset clears trace state, but loss stays visible for the whole run.
+            if loss != (0, 0, 0) && (loss != reported_loss || reset) {
+                reported_loss = loss;
+                emit(Event::Trace(Trace {
+                    session: active_session,
+                    data: TraceData::Loss {
+                        capture_ms: loss.0,
+                        recognition_finals: loss.1,
+                        translation_finals: loss.2,
+                    },
                 }));
             }
             let Some(packet) = packet else {
@@ -475,18 +504,26 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                 dropped_audio_samples.fetch_add(packet_samples, Relaxed);
                 continue;
             }
-            match packet.event {
-                CaptureEvent::Samples(samples) => {
+            let audio_end = match packet.event {
+                CaptureEvent::Samples(samples, end) => {
                     idle_silence = core::IdleSilence::default();
                     combined.extend_from_slice(&samples);
+                    last_audio_end = Some(end);
+                    end
                 }
                 CaptureEvent::Idle(elapsed) => {
+                    let Some(last_end) = last_audio_end else {
+                        continue;
+                    };
                     idle_silence.extend_until(elapsed, IDLE_SILENCE_LIMIT, &mut combined);
+                    last_end + elapsed.min(IDLE_REPORT_LIMIT)
                 }
                 CaptureEvent::Discontinuity => continue,
-            }
+            };
+            let combined_len = combined.len();
             let mut frames = combined.chunks_exact(FRAME);
-            for frame in frames.by_ref() {
+            for (index, frame) in frames.by_ref().enumerate() {
+                let observed_at = frame_end(audio_end, combined_len - (index + 1) * FRAME);
                 let rms = core::frame_rms(frame);
                 let audible = rms >= core::SILENT_RMS;
                 let (gain, input) = vad_input(frame, audible, &mut recent_audio, &mut vad_audio);
@@ -508,27 +545,25 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                         if speech {
                             turn.cancel();
                         }
-                        let audio = segmenter.push_pending(
-                            frame,
-                            speech_frame,
-                            packet.timestamp,
-                            |audio| match turn.poll(audio) {
-                                Ok(probability) => {
-                                    turn_score = probability;
-                                    probability.map(|value| value >= TURN_THRESHOLD)
+                        let audio =
+                            segmenter.push_pending(frame, speech_frame, observed_at, |audio| {
+                                match turn.poll(audio) {
+                                    Ok(probability) => {
+                                        turn_score = probability;
+                                        probability.map(|value| value >= TURN_THRESHOLD)
+                                    }
+                                    Err(error) => {
+                                        turn_error = Some(error);
+                                        Some(true)
+                                    }
                                 }
-                                Err(error) => {
-                                    turn_error = Some(error);
-                                    Some(true)
-                                }
-                            },
-                        );
+                            });
                         if audio.is_some() {
                             turn.cancel();
                         }
                         audio
                     }
-                    None => segmenter.push(frame, speech_frame, packet.timestamp),
+                    None => segmenter.push(frame, speech_frame, observed_at),
                 };
                 if let Some(error) = turn_error {
                     smart_turn = None;
@@ -568,14 +603,21 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                     }));
                 }
                 let is_final = final_audio.is_some();
-                if let Some(audio) = final_audio.or_else(|| asr_jobs.preview(&mut segmenter)) {
+                if let Some(audio) = final_audio.or_else(|| {
+                    drafts_allowed(
+                        translation_jobs.lock().unwrap().len(),
+                        queued_audio_samples.load(Relaxed),
+                    )
+                    .then(|| asr_jobs.preview(&mut segmenter))
+                    .flatten()
+                }) {
                     // Drafts have a freshness budget. Finals can wait for the bounded queue to drain.
                     let audio_ms = samples_to_ms(audio.samples.len());
                     let budget =
                         Duration::from_secs(6 + (audio.samples.len() / core::SAMPLE_RATE) as u64);
                     let (segment, speech_ms, cut) =
                         (audio.segment, audio.speech_ms, audio.cut.id());
-                    let pending = enqueue(
+                    let (pending, dropped) = enqueue(
                         &asr_jobs.pending,
                         Job {
                             session: active_session,
@@ -594,6 +636,7 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
                             data: audio,
                         },
                     );
+                    recognition_drops.fetch_add(usize::from(dropped), Relaxed);
                     emit(Event::Trace(Trace {
                         session: active_session,
                         data: TraceData::Segment {
@@ -616,6 +659,64 @@ pub fn run(inputs: Inputs<'_>, emit: impl Fn(Event)) -> Result<(), &'static str>
         stop.store(true, Relaxed);
         result
     })
+}
+
+fn frame_end(packet_end: Instant, trailing_samples: usize) -> Instant {
+    packet_end - crate::audio::sample_duration(trailing_samples)
+}
+
+fn drafts_allowed(translation_pending: usize, capture_pending: usize) -> bool {
+    // Give the two shared inference stages and the capture loop headroom before dropping finals.
+    translation_pending < 2 && capture_pending < 2 * FRAME
+}
+
+fn without_overlap<'a>(previous: &str, current: &'a str, language: &str) -> &'a str {
+    let cjk = matches!(language, "zh" | "yue" | "ja");
+    let (minimum, maximum) = if cjk { (2, 4) } else { (1, 2) };
+    let punctuation =
+        |c: char| c.is_ascii_punctuation() || "。！？、，；：﹁﹂「」『』“”‘’".contains(c);
+    let tokens = |text: &str| -> Vec<(usize, String)> {
+        if cjk {
+            text.char_indices()
+                .filter(|&(_, c)| !c.is_whitespace() && !punctuation(c))
+                .map(|(index, c)| (index + c.len_utf8(), c.to_string()))
+                .collect()
+        } else {
+            let mut end = 0;
+            text.split_inclusive(char::is_whitespace)
+                .filter_map(|chunk| {
+                    end += chunk.len();
+                    let word = chunk.trim_end().trim_matches(punctuation);
+                    (!word.is_empty()).then(|| (end, word.to_lowercase()))
+                })
+                .collect()
+        }
+    };
+    let before = tokens(previous);
+    let after = tokens(current);
+    // Keep ambiguous repetitions if the match would erase the entire new transcript.
+    // Avoid clipping embedded Latin words in CJK subtitles or matching short filler words.
+    for count in (minimum..=maximum.min(before.len()).min(after.len())).rev() {
+        let head = &after[..count];
+        if (cjk && head.iter().any(|(_, token)| token.is_ascii()))
+            || (!cjk && count == 1 && head[0].1.chars().count() < 3)
+        {
+            continue;
+        }
+        if before[before.len() - count..]
+            .iter()
+            .zip(head)
+            .all(|(a, b)| a.1 == b.1)
+        {
+            if count == after.len() {
+                return current;
+            }
+            return current[head[count - 1].0..].trim_start_matches(|c: char| {
+                c.is_whitespace() || "。！？、，；：﹂」』”’,.;:!?".contains(c)
+            });
+        }
+    }
+    current
 }
 
 fn vad_input<'a>(
@@ -670,7 +771,7 @@ fn next_translation(
     jobs.pop()
 }
 
-fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) -> usize {
+fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) -> (usize, bool) {
     let mut queue = queue.lock().unwrap();
     let now = Instant::now();
     let finalized = job.clock.is_some();
@@ -682,18 +783,24 @@ fn enqueue<T>(queue: &Mutex<Queue<Job<T>>>, job: Job<T>) -> usize {
                 || (pending.segment != job.segment
                     && (!finalized || pending.segment > job.segment)))
     });
-    if finalized {
-        let evicted = queue.push_final(job, |pending| pending.clock.is_none());
-        if let Some(evicted) = evicted.filter(|pending| pending.clock.is_some()) {
-            eprintln!(
-                "[subtitle queue] Dropped final segment {} in session {}: queue full",
-                evicted.segment, evicted.session
-            );
-        }
+    let dropped = if finalized {
+        queue
+            .push_final(job, |pending| pending.clock.is_none())
+            .is_some_and(|evicted| evicted.clock.is_some())
     } else {
         queue.push_if_space(job);
+        false
+    };
+    (queue.len(), dropped)
+}
+
+fn discard_pending<T>(queue: &Mutex<Queue<Job<T>>>) -> usize {
+    let mut queue = queue.lock().unwrap();
+    let mut finals = 0;
+    while let Some(job) = queue.pop() {
+        finals += usize::from(job.clock.is_some());
     }
-    queue.len()
+    finals
 }
 
 struct RecognitionQueue {
@@ -735,8 +842,11 @@ impl Drop for ActiveRecognition<'_> {
 fn recognize(
     mut engine: Asr,
     (worker, models, model, mut backend): (&Path, &Path, AsrModel, Backend),
-    jobs: &RecognitionQueue,
-    translation: &Mutex<Queue<Job<Text>>>,
+    (jobs, translation, translation_drops): (
+        &RecognitionQueue,
+        &Mutex<Queue<Job<Text>>>,
+        &AtomicUsize,
+    ),
     stop: &AtomicBool,
     session: &AtomicU64,
     output: mpsc::Sender<Output>,
@@ -744,13 +854,15 @@ fn recognize(
     let mut revision = 0;
     let mut last_detection = None::<(u64, String)>;
     let mut last_draft = None::<(u64, u64, Text)>;
+    let mut previous_final = None::<(u64, u64, String, String)>;
     let mut draft_prefix = DraftPrefix::default();
     let mut continuation = JapaneseContinuation::default();
     while !stop.load(Relaxed) {
         let mut send_text = |mut job: Job<Text>| {
             revision += 1;
             job.revision = revision;
-            enqueue(translation, job);
+            let (_, dropped) = enqueue(translation, job);
+            translation_drops.fetch_add(usize::from(dropped), Relaxed);
         };
         if let Some(ready) = continuation.take_ready(session.load(Relaxed), Instant::now()) {
             send_text(ready);
@@ -764,6 +876,12 @@ fn recognize(
         }
         let mut clock = job.clock.take();
         let is_final = clock.is_some();
+        let adjacent = previous_final.as_ref().filter(|(generation, segment, ..)| {
+            job.data.overlap_samples > 0
+                && *generation == job.session
+                && *segment + 1 == job.segment
+        });
+        let mut final_transcript = None;
         let decode_start = Instant::now();
         let report = |state, elapsed_ms, language, text| {
             let _ = output.send(Output::Trace(Trace {
@@ -806,12 +924,24 @@ fn recognize(
                 }
                 return;
             }
-            let value = result.text.trim();
+            let finalized = settled && is_final;
+            if !finalized && !drafts_allowed(translation.lock().unwrap().len(), 0) {
+                return;
+            }
+            let mut value = result.text.trim();
+            if let Some((_, _, previous_language, previous)) = adjacent
+                && previous_language == &language
+            {
+                value = without_overlap(previous, value, &language);
+            }
             if value.is_empty() {
                 draft_prefix.clear();
                 return;
             }
-            let finalized = settled && is_final;
+            if finalized {
+                final_transcript =
+                    Some((job.session, job.segment, language.clone(), value.to_owned()));
+            }
             let direct = matches!(language.as_str(), "zh" | "yue");
             // Confirm foreign draft input before it reaches either translation engine.
             // The complete final and Chinese/Cantonese script conversion keep their original input.
@@ -875,7 +1005,10 @@ fn recognize(
             );
         };
         let mut result = engine.decode(&job.data.samples, stop, |draft| publish(draft, false));
-        if result.is_err() && backend == Backend::Gpu && !stop.load(Relaxed) {
+        if matches!(&result, Err(error) if *error != "asr_truncated")
+            && backend == Backend::Gpu
+            && !stop.load(Relaxed)
+        {
             // Release GPU resources before attempting to restart on CPU.
             drop(engine);
             match Asr::start(worker, models, model, Acceleration::Cpu, stop) {
@@ -922,12 +1055,22 @@ fn recognize(
                 }
                 publish(result, true);
             }
+            Err("asr_truncated") if !stop.load(Relaxed) => {
+                report("error", elapsed, None, None);
+                draft_prefix.clear();
+                if is_final && job.live(session) {
+                    let _ = output.send(Output::Warning("asr_truncated"));
+                }
+            }
             Err(error) if !stop.load(Relaxed) => {
                 report("error", elapsed, None, None);
                 let _ = output.send(Output::Failed(error));
                 break;
             }
             Err(_) => break,
+        }
+        if is_final {
+            previous_final = final_transcript;
         }
     }
 }
@@ -1076,6 +1219,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frames_from_a_single_packet_have_distinct_sample_end_times() {
+        let end = Instant::now();
+        assert_eq!(
+            frame_end(end, FRAME + 80) + Duration::from_millis(96),
+            frame_end(end, 80)
+        );
+        assert_eq!(frame_end(end, 80) + Duration::from_millis(5), end);
+    }
+
+    #[test]
+    fn overlap_only_removes_an_exact_adjacent_boundary() {
+        assert_eq!(
+            without_overlap("It is ready.", "Ready, go now!", "en"),
+            "go now!"
+        );
+        assert_eq!(
+            without_overlap("向前出发。", "出发之后再联系。", "zh"),
+            "之后再联系。"
+        );
+        assert_eq!(
+            without_overlap("They will go.", "Goal achieved!", "en"),
+            "Goal achieved!"
+        );
+        assert_eq!(without_overlap("走。", "走开吧。", "zh"), "走开吧。");
+        assert_eq!(without_overlap("Stop!", "Stop!", "en"), "Stop!");
+        assert_eq!(
+            without_overlap("again again", "again again", "en"),
+            "again again"
+        );
+        assert_eq!(without_overlap("小心！", "小心！", "zh"), "小心！");
+        assert_eq!(
+            without_overlap("出发。", "「出发！」她接着说明。", "zh"),
+            "她接着说明。"
+        );
+    }
+
+    #[test]
+    fn capture_or_translation_pressure_suppresses_drafts() {
+        assert!(drafts_allowed(0, 0));
+        assert!(!drafts_allowed(2, 0));
+        assert!(!drafts_allowed(0, FRAME * 2));
+    }
+
+    #[test]
+    fn queue_reports_final_loss_but_not_discarded_drafts() {
+        let jobs = Mutex::new(Queue::new(1));
+        let now = Instant::now();
+        let job = |segment, finalized: bool| Job {
+            session: 1,
+            segment,
+            revision: 0,
+            draft_deadline: None,
+            clock: finalized.then(|| SegmentClock::new(1, segment, 100, now, now)),
+            data: (),
+        };
+        assert_eq!(enqueue(&jobs, job(1, false)), (1, false));
+        assert_eq!(enqueue(&jobs, job(1, true)), (1, false));
+        assert_eq!(enqueue(&jobs, job(2, true)), (1, true));
+    }
+
+    #[test]
+    fn resetting_a_queue_counts_abandoned_finals_only() {
+        let jobs = Mutex::new(Queue::new(4));
+        let now = Instant::now();
+        enqueue(
+            &jobs,
+            Job {
+                session: 1,
+                segment: 1,
+                revision: 0,
+                draft_deadline: None,
+                clock: Some(SegmentClock::new(1, 1, 100, now, now)),
+                data: (),
+            },
+        );
+        enqueue(
+            &jobs,
+            Job {
+                session: 1,
+                segment: 2,
+                revision: 0,
+                draft_deadline: None,
+                clock: None,
+                data: (),
+            },
+        );
+        assert_eq!(discard_pending(&jobs), 1);
+        assert_eq!(discard_pending(&jobs), 0);
+    }
+
+    #[test]
     fn a_waiting_final_bypasses_the_vulkan_draft_interval() {
         let now = Instant::now();
         let jobs = Mutex::new(Queue::new(4));
@@ -1170,6 +1404,7 @@ mod tests {
                     speech_start: now,
                     speech_end: now,
                     samples: Vec::new(),
+                    overlap_samples: 0,
                     cut: core::Cut::Silence,
                 },
             },

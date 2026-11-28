@@ -1,6 +1,10 @@
 use crate::job::{Job, Text};
 use std::time::{Duration, Instant};
 
+const CONTINUATION_WAIT: Duration = Duration::from_secs(4);
+// Match the sidecar's per-request subtitle limit, measured in Unicode characters.
+const TRANSLATION_CHAR_LIMIT: usize = 4096;
+
 #[derive(Default)]
 pub(crate) struct JapaneseContinuation {
     pending: Option<JapaneseTail>,
@@ -8,6 +12,7 @@ pub(crate) struct JapaneseContinuation {
 
 struct JapaneseTail {
     job: Job<Text>,
+    audio_segment: u64,
     speech_end: Instant,
     deadline: Instant,
 }
@@ -37,14 +42,22 @@ impl JapaneseContinuation {
         if let Some(expired) = self.take_ready(job.session, now) {
             send(expired);
         }
+        let audio_segment = job.segment;
         let japanese = job.data.language == "ja";
-        if let Some(pending) = &self.pending {
+        if let Some(pending) = &mut self.pending {
             // Use audio timestamps, since adjacent queued recognitions can arrive in a burst.
-            if japanese
-                && job.segment == pending.job.segment + 1
+            let adjacent = audio_segment == pending.audio_segment + 1
                 && speech_start.saturating_duration_since(pending.speech_end)
-                    <= Duration::from_millis(1500)
-            {
+                    <= Duration::from_millis(1500);
+            let joins = adjacent
+                && japanese
+                && pending.job.data.value.chars().count() + job.data.value.chars().count() + 1
+                    <= TRANSLATION_CHAR_LIMIT;
+            if adjacent && !joins && job.clock.is_none() {
+                // A provisional language change could advance the overlay past the pending row.
+                return;
+            }
+            if joins {
                 // An unfinished sentence keeps its row. A bare connector prefixes a new one.
                 job.data.value = format!(
                     "{}、{}",
@@ -60,13 +73,11 @@ impl JapaneseContinuation {
                         Some(previous) => clock.joining(previous),
                         None => clock,
                     });
+                } else {
+                    // A confirmed adjacent draft shows that the continuation is still in progress.
+                    pending.deadline = now + CONTINUATION_WAIT;
                 }
-                if let Some(job) = finish_japanese(job) {
-                    send(job);
-                }
-                return;
-            }
-            if let Some(previous) = self
+            } else if let Some(previous) = self
                 .pending
                 .take()
                 .and_then(|tail| finish_japanese(tail.job))
@@ -78,7 +89,7 @@ impl JapaneseContinuation {
             send(job);
             return;
         }
-        // Hold clearly unfinished forced cuts and dangling conjunctions for one more window.
+        // Even a merged final can end mid-sentence after another forced cut.
         let complete_end = japanese_subtitle_end(&job.data.value);
         let connective = complete_end < job.data.value.len();
         let incomplete = forced
@@ -105,8 +116,10 @@ impl JapaneseContinuation {
             }
             self.pending = Some(JapaneseTail {
                 job,
+                // The displayed row may still be anchored to an earlier audio window.
+                audio_segment,
                 speech_end,
-                deadline: now + Duration::from_secs(4),
+                deadline: now + CONTINUATION_WAIT,
             });
         } else if let Some(job) = finish_japanese(job) {
             send(job);
@@ -197,6 +210,125 @@ mod tests {
         assert!(jobs.iter().all(|job| job.segment == 4));
         assert!(jobs[0].clock.is_none());
         assert!(jobs[1].clock.is_some());
+    }
+
+    #[test]
+    fn consecutive_forced_breaks_wait_for_completion_on_the_first_row() {
+        let now = Instant::now();
+        let mut continuation = JapaneseContinuation::default();
+        let mut jobs = Vec::new();
+        for (segment, value) in [(4, "町を守るために。"), (5, "準備が必要なので。")]
+        {
+            continuation.accept(
+                recognized_job(1, segment, "ja", value, true, now),
+                true,
+                (now, now),
+                now,
+                |job| jobs.push(job),
+            );
+        }
+        assert!(jobs.is_empty());
+
+        continuation.accept(
+            recognized_job(1, 6, "ja", "先に戻ります。", true, now),
+            false,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].segment, 4);
+        assert_eq!(
+            jobs[0].data.value,
+            "町を守るために、準備が必要なので、先に戻ります。"
+        );
+        assert!(jobs[0].clock.is_some());
+    }
+
+    #[test]
+    fn provisional_language_does_not_displace_a_pending_japanese_final() {
+        let now = Instant::now();
+        let mut continuation = JapaneseContinuation::default();
+        let mut jobs = Vec::new();
+        continuation.accept(
+            recognized_job(1, 4, "ja", "町を守るために。", true, now),
+            true,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        continuation.accept(
+            recognized_job(1, 5, "en", "I came back.", false, now),
+            false,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        assert!(jobs.is_empty());
+
+        continuation.accept(
+            recognized_job(1, 5, "ja", "先に戻りました。", true, now),
+            false,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].segment, 4);
+        assert_eq!(jobs[0].data.value, "町を守るために、先に戻りました。");
+        assert!(jobs[0].clock.is_some());
+    }
+
+    #[test]
+    fn adjacent_japanese_draft_keeps_the_tail_live_until_its_final_arrives() {
+        let now = Instant::now();
+        let mut continuation = JapaneseContinuation::default();
+        let mut jobs = Vec::new();
+        continuation.accept(
+            recognized_job(1, 4, "ja", "町を守るために。", true, now),
+            true,
+            (now, now),
+            now,
+            |job| jobs.push(job),
+        );
+        continuation.accept(
+            recognized_job(1, 5, "ja", "先に戻ります", false, now),
+            false,
+            (now, now),
+            now + Duration::from_secs(3),
+            |job| jobs.push(job),
+        );
+        continuation.accept(
+            recognized_job(1, 5, "ja", "先に戻りました。", true, now),
+            false,
+            (now, now),
+            now + Duration::from_secs(5),
+            |job| jobs.push(job),
+        );
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].segment, 4);
+        assert_eq!(jobs[1].data.value, "町を守るために、先に戻りました。");
+    }
+
+    #[test]
+    fn long_continuations_stay_within_the_translation_request_limit() {
+        let now = Instant::now();
+        let mut continuation = JapaneseContinuation::default();
+        let mut jobs = Vec::new();
+        let first = format!("{}ために。", "あ".repeat(2048));
+        let second = format!("{}。", "い".repeat(2048));
+        for (segment, value, forced) in [(4, &first, true), (5, &second, false)] {
+            continuation.accept(
+                recognized_job(1, segment, "ja", value, true, now),
+                forced,
+                (now, now),
+                now,
+                |job| jobs.push(job),
+            );
+        }
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].data.value, first);
+        assert_eq!(jobs[1].data.value, second);
     }
 
     #[test]

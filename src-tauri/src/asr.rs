@@ -181,6 +181,7 @@ impl Asr {
                         None => Ok(reply),
                         Some("asr_model_missing") => Err("asr_model_missing"),
                         Some("qwen_runtime_missing") => Err("qwen_runtime_missing"),
+                        Some("asr_truncated") => Err("asr_truncated"),
                         _ => Err("asr_failed"),
                     };
                 }
