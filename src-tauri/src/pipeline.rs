@@ -1,10 +1,10 @@
 use crate::asr::{Acceleration, Asr, AsrModel, Backend, Recognition};
 use crate::audio::CaptureEvent;
 use crate::core::{self, AudioJob, Gate, Queue, Segmenter, SpeechGate, samples_to_ms};
-use crate::draft::DraftPrefix;
+use crate::draft::{DraftPrefix, EarlySentences};
 use crate::endpoint::UnfinishedDraft;
 use crate::japanese::JapaneseContinuation;
-use crate::job::{Job, Text};
+use crate::job::{EarlyDelivery, EarlyText, Job, Text};
 use crate::language_route::LanguageRoute;
 use crate::smart_turn::SmartTurn;
 use crate::timing::SegmentClock;
@@ -14,9 +14,9 @@ use crate::vad_gain::vad_gain;
 use crate::vad_gain::{VAD_QUIET_MAX_GAIN, VAD_REGULAR_MAX_GAIN, VAD_REGULAR_PEAK};
 use serde::Serialize;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
@@ -970,9 +970,11 @@ fn recognize(
 ) {
     let mut revision = 0;
     let mut last_detection = None::<(u64, String)>;
-    let mut last_draft = None::<(u64, u64, Text)>;
+    let mut last_draft = None::<(u64, u64, String, String)>;
     let mut previous_final = None::<(u64, u64, String, String)>;
     let mut draft_prefix = DraftPrefix::default();
+    let mut early = EarlySentences::default();
+    let mut early_missed = None::<Arc<AtomicBool>>;
     let mut unfinished = UnfinishedDraft::default();
     let mut language_route = LanguageRoute::<Job<Text>>::default();
     let mut continuation = JapaneseContinuation::default();
@@ -999,6 +1001,9 @@ fn recognize(
             continue;
         }
         language_route.reset(job.session);
+        if early.start(job.session, job.segment) {
+            early_missed = None;
+        }
         let mut clock = job.clock.take();
         let is_final = clock.is_some();
         if is_final {
@@ -1059,6 +1064,7 @@ fn recognize(
             let Some(language) = result.language else {
                 if settled {
                     draft_prefix.clear();
+                    early.interrupt();
                 }
                 return;
             };
@@ -1066,12 +1072,16 @@ fn recognize(
                 detect_language(&mut last_detection, job.session, &language, &output);
                 draft_prefix.clear();
                 if settled {
+                    early.interrupt();
                     let _ = output.send(Output::Warning("unsupported_language"));
                 }
                 return;
             }
             let finalized = settled && is_final;
             if !finalized && !drafts_allowed(translation.lock().unwrap().len(), 0) {
+                if settled {
+                    early.interrupt();
+                }
                 return;
             }
             let mut value = result.text.trim();
@@ -1082,10 +1092,16 @@ fn recognize(
             }
             if value.is_empty() {
                 draft_prefix.clear();
+                if settled {
+                    early.interrupt();
+                }
                 return;
             }
             let direct = matches!(language.as_str(), "zh" | "yue");
             if !finalized && language_route.blocks_draft(direct, job.data.speech_ms, settled) {
+                if settled {
+                    early.interrupt();
+                }
                 return;
             }
             if !direct && finalized {
@@ -1106,6 +1122,46 @@ fn recognize(
                 final_transcript =
                     Some((job.session, job.segment, language.clone(), value.to_owned()));
             }
+            let full_value = value;
+            if settled && !is_final {
+                // Keep existing Japanese continuation ordering if the preceding audio cut mid-sentence.
+                if continuation.waiting() {
+                    early.interrupt();
+                } else if let Some((row, sentence)) = early.confirm(&language, value) {
+                    let missed =
+                        early_missed.get_or_insert_with(|| Arc::new(AtomicBool::new(false)));
+                    let mut clock = SegmentClock::new(
+                        job.session,
+                        row,
+                        job.data.speech_ms,
+                        job.data.speech_end,
+                        decode_start,
+                    );
+                    clock.recognized(decode_start, Instant::now());
+                    send_text(Job {
+                        session: job.session,
+                        segment: row,
+                        revision: 0,
+                        draft_deadline: None,
+                        clock: Some(clock),
+                        data: Text {
+                            language: language.clone(),
+                            value: sentence.to_owned(),
+                            early: Some(EarlyText::Sentence(EarlyDelivery::new(Arc::clone(
+                                missed,
+                            )))),
+                        },
+                    });
+                    draft_prefix.clear();
+                }
+            }
+            let row = early.row();
+            let Some(value) = early.remaining(&language, value, finalized) else {
+                return;
+            };
+            if value.is_empty() && !finalized {
+                return;
+            }
             // Confirm foreign draft input before it reaches either translation engine.
             // The complete final and Chinese/Cantonese script conversion keep their original input.
             let value = if finalized || direct {
@@ -1113,22 +1169,22 @@ fn recognize(
                 value
             } else {
                 let Some(prefix) =
-                    draft_prefix.observe(job.session, job.segment, &language, value, settled)
+                    draft_prefix.observe(job.session, row, &language, value, settled)
                 else {
                     return;
                 };
                 prefix
             };
-            if let Some((generation, segment, previous)) = &last_draft
+            if let Some((generation, segment, previous_language, previous)) = &last_draft
                 && *generation == job.session
-                && *segment == job.segment
+                && *segment == row
             {
                 // A longer audio window starts decoding from the beginning. Keep the
                 // old line until the new hypothesis catches up or the window finishes.
                 if (!finalized
                     && (!settled || !direct)
-                    && value.chars().count() < previous.value.chars().count())
-                    || (!finalized && language == previous.language && value == previous.value)
+                    && value.chars().count() < previous.chars().count())
+                    || (!finalized && &language == previous_language && value == previous)
                 {
                     return;
                 }
@@ -1136,22 +1192,24 @@ fn recognize(
             let text = Text {
                 language,
                 value: value.to_owned(),
+                // The translation worker sees earlier queue outcomes before it takes this remainder.
+                early: early_missed
+                    .as_ref()
+                    .filter(|_| finalized && value != full_value)
+                    .map(|missed| EarlyText::Remainder {
+                        missed: Arc::clone(missed),
+                        full: full_value.to_owned(),
+                    }),
             };
-            last_draft = Some((
-                job.session,
-                job.segment,
-                Text {
-                    language: text.language.clone(),
-                    value: text.value.clone(),
-                },
-            ));
+            last_draft = Some((job.session, row, text.language.clone(), text.value.clone()));
             let mut final_clock = if finalized { clock.take() } else { None };
             if let Some(clock) = &mut final_clock {
+                clock.subtitle_row(row);
                 clock.recognized(decode_start, Instant::now());
             }
             let recognized = Job {
                 session: job.session,
-                segment: job.segment,
+                segment: row,
                 revision: 0,
                 draft_deadline: (!finalized).then(|| {
                     job.draft_deadline
@@ -1237,6 +1295,7 @@ fn recognize(
             Err("asr_truncated") if !stop.load(Relaxed) => {
                 report("error", elapsed, None, None);
                 draft_prefix.clear();
+                early.interrupt();
                 if is_final && job.live(session) {
                     let _ = output.send(Output::Warning("asr_truncated"));
                 }
@@ -1310,6 +1369,10 @@ fn translate(
             continue;
         };
         if !job.live(session) {
+            continue;
+        }
+        job.data.restore_early_prefix();
+        if job.data.value.is_empty() {
             continue;
         }
         let translation_start = Instant::now();
@@ -1387,6 +1450,9 @@ fn translate(
                 }
                 if let Some(clock) = &mut job.clock {
                     clock.translated(started, Instant::now());
+                }
+                if let Some(EarlyText::Sentence(delivery)) = &mut job.data.early {
+                    delivery.delivered();
                 }
                 let _ = output.send(Output::Warning(""));
                 let _ = output.send(Output::Text(job.with_data(text)));
@@ -1634,8 +1700,28 @@ mod tests {
             data: Text {
                 language: language.into(),
                 value: value.into(),
+                early: None,
             },
         }
+    }
+
+    #[test]
+    fn an_evicted_early_final_is_restored_in_the_audio_final() {
+        let now = Instant::now();
+        let jobs = Mutex::new(Queue::new(1));
+        let missed = Arc::new(AtomicBool::new(false));
+        let mut early = final_text_job(1, 1, "en", "First sentence.", now);
+        early.data.early = Some(EarlyText::Sentence(EarlyDelivery::new(Arc::clone(&missed))));
+        let mut tail = final_text_job(1, 2, "en", "Next sentence.", now);
+        tail.data.early = Some(EarlyText::Remainder {
+            missed,
+            full: "First sentence. Next sentence.".into(),
+        });
+        enqueue(&jobs, early);
+        assert_eq!(enqueue(&jobs, tail), (1, true));
+        let mut tail = jobs.lock().unwrap().pop().unwrap();
+        tail.data.restore_early_prefix();
+        assert_eq!(tail.data.value, "First sentence. Next sentence.");
     }
 
     #[test]
@@ -1651,6 +1737,7 @@ mod tests {
             data: Text {
                 language: "en".into(),
                 value: "Subtitle".into(),
+                early: None,
             },
         };
         enqueue(&jobs, text_job(2, None));

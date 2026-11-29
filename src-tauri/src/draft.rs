@@ -1,3 +1,172 @@
+use crate::endpoint::dependent_tail;
+
+#[derive(Default)]
+pub(crate) struct EarlySentences {
+    window: (u64, u64),
+    extra_rows: u64,
+    previous: Option<(String, String)>,
+    committed: Option<(String, String)>,
+}
+
+impl EarlySentences {
+    pub(crate) fn start(&mut self, session: u64, segment: u64) -> bool {
+        if self.window != (session, segment) {
+            if self.window.0 != session {
+                self.extra_rows = 0;
+            }
+            self.window = (session, segment);
+            self.previous = None;
+            self.committed = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn row(&self) -> u64 {
+        self.window.1 + self.extra_rows
+    }
+
+    pub(crate) fn interrupt(&mut self) {
+        self.previous = None;
+    }
+
+    pub(crate) fn confirm<'a>(&mut self, language: &str, text: &'a str) -> Option<(u64, &'a str)> {
+        // Only completed decodes of different audio snapshots may confirm one another.
+        let (previous_language, previous) =
+            self.previous.replace((language.into(), text.into()))?;
+        if previous_language != language {
+            return None;
+        }
+        let tail = self.remaining(language, text, false)?;
+        let offset = text.len() - tail.len();
+        let end = sentence_boundary(tail, language, |end| {
+            previous
+                .strip_prefix(&text[..offset + end])
+                .is_some_and(has_next_sentence)
+        })?;
+        let row = self.row();
+        self.committed = Some((language.into(), text[..offset + end].into()));
+        self.extra_rows += 1;
+        Some((row, &tail[..end]))
+    }
+
+    pub(crate) fn remaining<'a>(
+        &self,
+        language: &str,
+        text: &'a str,
+        final_result: bool,
+    ) -> Option<&'a str> {
+        let Some((committed_language, committed)) = &self.committed else {
+            return Some(text);
+        };
+        let remainder = (committed_language == language)
+            .then(|| {
+                let prefix = without_end_marks(committed);
+                let head = text.get(..prefix.len())?;
+                let rest = &text[prefix.len()..];
+                // Permit a cosmetic terminal mark change, but never consume part of a revised word.
+                (head.eq_ignore_ascii_case(prefix)
+                    && (matches!(language, "zh" | "yue" | "ja" | "th")
+                        || rest
+                            .chars()
+                            .next()
+                            .is_none_or(|ch| !ch.is_alphanumeric() && ch != '\'')))
+                .then(|| {
+                    rest.trim_start_matches(|ch: char| {
+                        ch.is_whitespace() || ".?!,;:。？！、，；：…".contains(ch)
+                    })
+                })
+            })
+            .flatten();
+        // A genuine ASR rewrite must reach the final translation intact.
+        remainder.or_else(|| final_result.then_some(text))
+    }
+}
+
+fn has_next_sentence(tail: &str) -> bool {
+    tail.trim_start()
+        .chars()
+        .next()
+        .is_some_and(char::is_alphanumeric)
+}
+
+fn sentence_boundary(
+    text: &str,
+    language: &str,
+    mut confirmed: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    let mut closing = Vec::new();
+    let mut boundary = None;
+    for (index, mark) in text.char_indices() {
+        if closing.last() == Some(&mark) {
+            closing.pop();
+            continue;
+        }
+        if let Some(end) = match mark {
+            '“' => Some('”'),
+            '「' => Some('」'),
+            '『' => Some('』'),
+            '"' => Some('"'),
+            '(' => Some(')'),
+            '（' => Some('）'),
+            _ => None,
+        } {
+            closing.push(end);
+        }
+        if !closing.is_empty() || !".?!。？！".contains(mark) {
+            continue;
+        }
+        let end = index + mark.len_utf8();
+        let rest = &text[end..];
+        if !has_next_sentence(rest) {
+            continue;
+        }
+        if mark == '.' {
+            let last = text[..index].split_whitespace().next_back().unwrap_or("");
+            // A space and a sentence start distinguish a period from decimals and most abbreviations.
+            if !rest.starts_with(char::is_whitespace)
+                || rest.trim_start().starts_with(char::is_lowercase)
+                || last.chars().count() <= 1
+                || last.ends_with('.')
+                || last.rsplit_once('.').is_some_and(|(_, tail)| {
+                    tail.chars().count() == 1 && tail.starts_with(char::is_alphabetic)
+                })
+                || matches!(
+                    last.to_ascii_lowercase().as_str(),
+                    "dr" | "mr"
+                        | "mrs"
+                        | "ms"
+                        | "prof"
+                        | "rev"
+                        | "capt"
+                        | "lt"
+                        | "col"
+                        | "sgt"
+                        | "st"
+                        | "vs"
+                        | "etc"
+                        | "no"
+                )
+            {
+                continue;
+            }
+        }
+        let candidate = &text[..end];
+        if candidate
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .take(2)
+            .count()
+            == 2
+            && dependent_tail(language, candidate).is_none()
+            && confirmed(end)
+        {
+            boundary = Some(end);
+        }
+    }
+    boundary
+}
+
 #[derive(Default)]
 pub(crate) struct DraftPrefix {
     previous: Option<(u64, u64, String, String)>,
@@ -123,7 +292,112 @@ fn without_dependent_tail<'a>(mut prefix: &'a str, language: &str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::DraftPrefix;
+    use super::{DraftPrefix, EarlySentences};
+
+    #[test]
+    fn finished_sentences_get_their_own_rows_before_the_audio_window_finishes() {
+        let mut sentences = EarlySentences::default();
+        sentences.start(1, 4);
+        assert_eq!(sentences.confirm("zh", "功能今天上线。"), None);
+        assert_eq!(sentences.confirm("zh", "功能今天上线。接下来"), None);
+        assert_eq!(
+            sentences.confirm("zh", "功能今天上线。接下来介绍"),
+            Some((4, "功能今天上线。"))
+        );
+        assert_eq!(sentences.row(), 5);
+        assert_eq!(
+            sentences.confirm("zh", "功能今天上线。接下来介绍流程。请先"),
+            None
+        );
+        assert_eq!(
+            sentences.confirm("zh", "功能今天上线。接下来介绍流程。请先登录"),
+            Some((5, "接下来介绍流程。"))
+        );
+        assert_eq!(
+            sentences.remaining("zh", "功能今天上线。接下来介绍流程。请先登录。", true),
+            Some("请先登录。")
+        );
+        sentences.start(1, 5);
+        assert_eq!(sentences.row(), 7);
+        sentences.start(2, 1);
+        assert_eq!(sentences.row(), 1);
+    }
+
+    #[test]
+    fn unstable_punctuation_and_abbreviations_do_not_commit() {
+        let mut sentences = EarlySentences::default();
+        sentences.start(1, 1);
+        assert_eq!(
+            sentences.confirm("en", "Ask Dr. Lee about version 2.5."),
+            None
+        );
+        assert_eq!(
+            sentences.confirm("en", "Ask Dr. Lee about version 2.5. Then call"),
+            None
+        );
+        assert_eq!(
+            sentences.confirm("en", "Ask Dr. Lee about version 2.5, then call them"),
+            None
+        );
+        assert_eq!(
+            sentences.confirm("de", "Ask Dr. Lee about version 2.5. Then call"),
+            None
+        );
+    }
+
+    #[test]
+    fn quotations_and_dependent_endings_wait_for_an_outer_sentence_boundary() {
+        let mut sentences = EarlySentences::default();
+        for (segment, language, fragment, full, expected) in [
+            (
+                1,
+                "en",
+                "He asked, \"Is it ready? We are waiting.\"",
+                "He asked, \"Is it ready? We are waiting.\" and left. We stayed",
+                "He asked, \"Is it ready? We are waiting.\" and left.",
+            ),
+            (
+                2,
+                "ja",
+                "電車が遅れているので。駅で待ちました",
+                "電車が遅れているので。駅で待ちました。次は歩きます",
+                "電車が遅れているので。駅で待ちました。",
+            ),
+        ] {
+            sentences.start(1, segment);
+            assert_eq!(sentences.confirm(language, fragment), None);
+            assert_eq!(sentences.confirm(language, fragment), None);
+            assert_eq!(sentences.confirm(language, full), None);
+            assert_eq!(
+                sentences.confirm(language, full).map(|(_, value)| value),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn final_reconciliation_never_drops_a_rewritten_source_prefix() {
+        let mut sentences = EarlySentences::default();
+        sentences.start(1, 1);
+        let draft = "The train is ready. We can";
+        assert_eq!(sentences.confirm("en", draft), None);
+        assert_eq!(
+            sentences.confirm("en", draft),
+            Some((1, "The train is ready."))
+        );
+        assert_eq!(sentences.remaining("en", "The train", false), None);
+        assert_eq!(
+            sentences.remaining("en", "The train is ready.", true),
+            Some("")
+        );
+        assert_eq!(
+            sentences.remaining("en", "The train is ready, we can go.", true),
+            Some("we can go.")
+        );
+        let revised = "The train is late. We can take a bus.";
+        assert_eq!(sentences.remaining("en", revised, false), None);
+        assert_eq!(sentences.remaining("en", revised, true), Some(revised));
+    }
 
     #[test]
     fn whitespace_prefix_waits_for_a_word_boundary_and_holds_the_new_tail() {

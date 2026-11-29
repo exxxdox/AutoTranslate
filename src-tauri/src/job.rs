@@ -1,5 +1,6 @@
 use crate::timing::SegmentClock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 pub(crate) struct Job<T> {
@@ -34,4 +35,52 @@ impl<T> Job<T> {
 pub(crate) struct Text {
     pub(crate) language: String,
     pub(crate) value: String,
+    pub(crate) early: Option<EarlyText>,
+}
+
+impl Text {
+    pub(crate) fn restore_early_prefix(&mut self) {
+        if let Some(EarlyText::Remainder { missed, full }) = &self.early
+            && missed.load(Relaxed)
+        {
+            self.value.clone_from(full);
+        }
+    }
+
+    pub(crate) fn max_chars(&self) -> usize {
+        let chars = self.value.chars().count();
+        match &self.early {
+            Some(EarlyText::Remainder { full, .. }) => chars.max(full.chars().count()),
+            _ => chars,
+        }
+    }
+}
+
+pub(crate) enum EarlyText {
+    Sentence(EarlyDelivery),
+    Remainder {
+        missed: Arc<AtomicBool>,
+        full: String,
+    },
+}
+
+// A failed or evicted early translation must leave the original text available to the final.
+pub(crate) struct EarlyDelivery(Option<Arc<AtomicBool>>);
+
+impl EarlyDelivery {
+    pub(crate) fn new(missed: Arc<AtomicBool>) -> Self {
+        Self(Some(missed))
+    }
+
+    pub(crate) fn delivered(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for EarlyDelivery {
+    fn drop(&mut self) {
+        if let Some(missed) = self.0.take() {
+            missed.store(true, Relaxed);
+        }
+    }
 }

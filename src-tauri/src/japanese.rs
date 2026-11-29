@@ -1,4 +1,5 @@
-use crate::job::{Job, Text};
+use crate::job::{EarlyText, Job, Text};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CONTINUATION_WAIT: Duration = Duration::from_secs(4);
@@ -18,6 +19,10 @@ struct JapaneseTail {
 }
 
 impl JapaneseContinuation {
+    pub(crate) fn waiting(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(crate) fn take_ready(&mut self, session: u64, now: Instant) -> Option<Job<Text>> {
         let pending = self.pending.as_ref()?;
         if pending.job.session != session {
@@ -51,13 +56,22 @@ impl JapaneseContinuation {
                     <= Duration::from_millis(1500);
             let joins = adjacent
                 && japanese
-                && pending.job.data.value.chars().count() + job.data.value.chars().count() + 1
+                && pending.job.data.max_chars() + job.data.max_chars() + 1
                     <= TRANSLATION_CHAR_LIMIT;
             if adjacent && !joins && job.clock.is_none() {
                 // A provisional language change could advance the overlay past the pending row.
                 return;
             }
             if joins {
+                if job.clock.is_some()
+                    && let Some(EarlyText::Remainder { missed, full }) = &pending.job.data.early
+                {
+                    // Early sentences are held while a continuation is pending, so only the older side can need recovery.
+                    job.data.early = Some(EarlyText::Remainder {
+                        missed: Arc::clone(missed),
+                        full: format!("{}、{}", trim_japanese_punctuation(full), job.data.value),
+                    });
+                }
                 // An unfinished sentence keeps its row. A bare connector prefixes a new one.
                 job.data.value = format!(
                     "{}、{}",
@@ -108,6 +122,7 @@ impl JapaneseContinuation {
                     data: Text {
                         language: "ja".into(),
                         value: suffix.trim_start().to_owned(),
+                        early: None,
                     },
                 };
                 // Release the complete prefix without waiting on a connector.
@@ -131,7 +146,7 @@ fn finish_japanese(mut job: Job<Text>) -> Option<Job<Text>> {
     job.data
         .value
         .truncate(japanese_subtitle_end(&job.data.value));
-    (!job.data.value.is_empty()).then_some(job)
+    (!job.data.value.is_empty() || job.data.early.is_some()).then_some(job)
 }
 
 fn trim_japanese_punctuation(text: &str) -> &str {
@@ -173,6 +188,7 @@ mod tests {
             data: Text {
                 language: language.into(),
                 value: value.into(),
+                early: None,
             },
         }
     }

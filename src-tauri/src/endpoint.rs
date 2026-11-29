@@ -25,7 +25,7 @@ impl UnfinishedDraft {
     }
 }
 
-fn dependent_tail(language: &str, text: &str) -> Option<String> {
+pub(crate) fn dependent_tail(language: &str, text: &str) -> Option<String> {
     let text = text.trim_end();
     if text.ends_with(['?', '!', '？', '！']) {
         return None;
