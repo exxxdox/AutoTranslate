@@ -66,6 +66,8 @@ impl JapaneseContinuation {
                 );
                 if pending.job.clock.is_some() {
                     job.segment = pending.job.segment;
+                    // The joined row has a single translation, so show its outer boundaries.
+                    job.data.boundary.leading = pending.job.data.boundary.leading;
                 }
                 if let Some(clock) = job.clock.take() {
                     let previous = self.pending.take().and_then(|tail| tail.job.clock);
@@ -108,6 +110,7 @@ impl JapaneseContinuation {
                     data: Text {
                         language: "ja".into(),
                         value: suffix.trim_start().to_owned(),
+                        boundary: Default::default(),
                     },
                 };
                 // Release the complete prefix without waiting on a connector.
@@ -173,6 +176,7 @@ mod tests {
             data: Text {
                 language: language.into(),
                 value: value.into(),
+                boundary: Default::default(),
             },
         }
     }
@@ -243,6 +247,30 @@ mod tests {
             "町を守るために、準備が必要なので、先に戻ります。"
         );
         assert!(jobs[0].clock.is_some());
+    }
+
+    #[test]
+    fn a_joined_subtitle_keeps_only_its_outer_cut_marks() {
+        use crate::job::SubtitleBoundary;
+
+        let now = Instant::now();
+        let mut continuation = JapaneseContinuation::default();
+        let mut first = recognized_job(1, 4, "ja", "町を守るために。", true, now);
+        first.data.boundary = SubtitleBoundary {
+            leading: false,
+            trailing: true,
+        };
+        continuation.accept(first, true, (now, now), now, |_| panic!("pending sentence"));
+        let mut next = recognized_job(1, 5, "ja", "先に戻ります。", true, now);
+        next.data.boundary = SubtitleBoundary {
+            leading: true,
+            trailing: true,
+        };
+        let mut rendered = Vec::new();
+        continuation.accept(next, true, (now, now), now, |job| {
+            rendered.push(job.data.boundary.mark(job.data.value));
+        });
+        assert_eq!(rendered, ["町を守るために、先に戻ります。 --"]);
     }
 
     #[test]

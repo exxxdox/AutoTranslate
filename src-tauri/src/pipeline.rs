@@ -4,7 +4,7 @@ use crate::core::{self, AudioJob, Gate, Queue, Segmenter, SpeechGate, samples_to
 use crate::draft::DraftPrefix;
 use crate::endpoint::UnfinishedDraft;
 use crate::japanese::JapaneseContinuation;
-use crate::job::{Job, Text};
+use crate::job::{Job, SubtitleBoundary, Text};
 use crate::language_route::LanguageRoute;
 use crate::smart_turn::SmartTurn;
 use crate::timing::SegmentClock;
@@ -1136,6 +1136,7 @@ fn recognize(
             let text = Text {
                 language,
                 value: value.to_owned(),
+                boundary: SubtitleBoundary::for_audio(&job.data, finalized),
             };
             last_draft = Some((
                 job.session,
@@ -1143,6 +1144,7 @@ fn recognize(
                 Text {
                     language: text.language.clone(),
                     value: text.value.clone(),
+                    boundary: text.boundary,
                 },
             ));
             let mut final_clock = if finalized { clock.take() } else { None };
@@ -1389,6 +1391,8 @@ fn translate(
                     clock.translated(started, Instant::now());
                 }
                 let _ = output.send(Output::Warning(""));
+                // Decorations belong to the displayed subtitle, after translation and overlap removal.
+                let text = job.data.boundary.mark(text);
                 let _ = output.send(Output::Text(job.with_data(text)));
             }
             Err(TranslationError::Cancelled) => {}
@@ -1634,6 +1638,7 @@ mod tests {
             data: Text {
                 language: language.into(),
                 value: value.into(),
+                boundary: SubtitleBoundary::default(),
             },
         }
     }
@@ -1651,6 +1656,7 @@ mod tests {
             data: Text {
                 language: "en".into(),
                 value: "Subtitle".into(),
+                boundary: SubtitleBoundary::default(),
             },
         };
         enqueue(&jobs, text_job(2, None));
