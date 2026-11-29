@@ -1,11 +1,20 @@
 use crate::endpoint::dependent_tail;
 
+const DRAFT_MARKS: [char; 10] = ['。', '！', '？', '!', '?', '、', '，', ',', '；', ';'];
+const ANCHOR_DRIFT_CHARS: usize = 24;
+
 #[derive(Default)]
 pub(crate) struct EarlySentences {
     window: (u64, u64),
     extra_rows: u64,
     previous: Option<(String, String)>,
-    committed: Option<(String, String)>,
+    committed: Option<CommittedSentence>,
+}
+
+struct CommittedSentence {
+    language: String,
+    text: String,
+    next_start: Option<String>,
 }
 
 impl EarlySentences {
@@ -37,7 +46,15 @@ impl EarlySentences {
         if previous_language != language {
             return None;
         }
-        let tail = self.remaining(language, text, false)?;
+        let tail = self.exact_remaining(language, text)?;
+        let previous_tail = self.exact_remaining(language, &previous);
+        if let Some(committed) = &mut self.committed
+            && committed.next_start.is_none()
+            && let Some(previous_tail) = previous_tail
+        {
+            // The draft that closed the previous sentence may only have caught the first syllables.
+            committed.next_start = shared_draft_anchor(language, tail, previous_tail);
+        }
         let offset = text.len() - tail.len();
         let end = sentence_boundary(tail, language, |end| {
             previous
@@ -45,7 +62,12 @@ impl EarlySentences {
                 .is_some_and(has_next_sentence)
         })?;
         let row = self.row();
-        self.committed = Some((language.into(), text[..offset + end].into()));
+        let full_end = offset + end;
+        self.committed = Some(CommittedSentence {
+            language: language.into(),
+            text: text[..full_end].into(),
+            next_start: shared_draft_anchor(language, &text[full_end..], &previous[full_end..]),
+        });
         self.extra_rows += 1;
         Some((row, &tail[..end]))
     }
@@ -56,31 +78,90 @@ impl EarlySentences {
         text: &'a str,
         final_result: bool,
     ) -> Option<&'a str> {
-        let Some((committed_language, committed)) = &self.committed else {
+        if let Some(tail) = self.exact_remaining(language, text) {
+            return Some(tail);
+        }
+        // Only drafts use the next-sentence anchor. An ASR rewrite still reaches the final intact.
+        if final_result {
+            return Some(text);
+        }
+        let committed = self.committed.as_ref()?;
+        let anchor = committed.next_start.as_deref()?;
+        if committed.language != language || !text.contains(anchor) {
+            return None;
+        }
+        let mut matches = 0;
+        let end = sentence_boundary(text, language, |end| {
+            let found = starts_with_anchor(language, text[end..].trim_start(), anchor);
+            matches += usize::from(found);
+            found
+        })?;
+        // Repeated openings or a distant boundary could skip some of the unsent speech.
+        let drift = text[..end]
+            .chars()
+            .count()
+            .abs_diff(committed.text.chars().count());
+        (matches == 1 && drift <= ANCHOR_DRIFT_CHARS).then(|| text[end..].trim_start())
+    }
+
+    fn exact_remaining<'a>(&self, language: &str, text: &'a str) -> Option<&'a str> {
+        let Some(committed) = &self.committed else {
             return Some(text);
         };
-        let remainder = (committed_language == language)
-            .then(|| {
-                let prefix = without_end_marks(committed);
-                let head = text.get(..prefix.len())?;
-                let rest = &text[prefix.len()..];
-                // Permit a cosmetic terminal mark change, but never consume part of a revised word.
-                (head.eq_ignore_ascii_case(prefix)
-                    && (matches!(language, "zh" | "yue" | "ja" | "th")
-                        || rest
-                            .chars()
-                            .next()
-                            .is_none_or(|ch| !ch.is_alphanumeric() && ch != '\'')))
-                .then(|| {
-                    rest.trim_start_matches(|ch: char| {
-                        ch.is_whitespace() || ".?!,;:。？！、，；：…".contains(ch)
-                    })
-                })
+        let prefix = without_end_marks(&committed.text);
+        let head = text.get(..prefix.len())?;
+        let rest = &text[prefix.len()..];
+        // Permit a cosmetic terminal mark change, but never consume part of a revised word.
+        (committed.language == language
+            && head.eq_ignore_ascii_case(prefix)
+            && (unspaced_language(language) || rest.chars().next().is_none_or(|ch| !word_char(ch))))
+        .then(|| {
+            rest.trim_start_matches(|ch: char| {
+                ch.is_whitespace() || ".?!,;:。？！、，；：…".contains(ch)
             })
-            .flatten();
-        // A genuine ASR rewrite must reach the final translation intact.
-        remainder.or_else(|| final_result.then_some(text))
+        })
     }
+}
+
+fn unspaced_language(language: &str) -> bool {
+    matches!(language, "zh" | "yue" | "ja" | "th")
+}
+
+fn word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '\'' | '’' | '-')
+}
+
+fn draft_anchor<'a>(language: &str, text: &'a str) -> Option<&'a str> {
+    // Both settled decodes must include the same recognizable start of the next sentence.
+    if unspaced_language(language) {
+        let (index, ch) = text
+            .char_indices()
+            .take_while(|(_, ch)| ch.is_alphanumeric())
+            .nth(5)?;
+        return Some(&text[..index + ch.len_utf8()]);
+    }
+    let mut tail = text;
+    for _ in 0..3 {
+        tail = tail.trim_start();
+        let end = tail.find(|ch| !word_char(ch)).unwrap_or(tail.len());
+        if end == 0 {
+            return None;
+        }
+        tail = &tail[end..];
+    }
+    Some(&text[..text.len() - tail.len()])
+}
+
+fn starts_with_anchor(language: &str, text: &str, anchor: &str) -> bool {
+    text.strip_prefix(anchor).is_some_and(|rest| {
+        unspaced_language(language) || rest.chars().next().is_none_or(|ch| !word_char(ch))
+    })
+}
+
+fn shared_draft_anchor(language: &str, current: &str, previous: &str) -> Option<String> {
+    draft_anchor(language, current.trim_start())
+        .filter(|anchor| starts_with_anchor(language, previous.trim_start(), anchor))
+        .map(str::to_owned)
 }
 
 fn has_next_sentence(tail: &str) -> bool {
@@ -205,11 +286,8 @@ impl DraftPrefix {
         let prefix = if last_confirmed {
             shared
         } else if unspaced {
-            // Without a word boundary, a common character prefix can end mid-word.
-            shared
-                .rmatch_indices(['。', '！', '？', '!', '?'])
-                .next()
-                .map_or("", |(index, mark)| &shared[..index + mark.len()])
+            // Clause punctuation can release a translation draft while an unspaced sentence continues.
+            through_draft_boundary(shared)
         } else if [&old_text[shared_bytes..], &text[shared_bytes..]]
             .iter()
             .all(|next| next.chars().next().is_none_or(char::is_whitespace))
@@ -233,7 +311,11 @@ impl DraftPrefix {
                     "no" | "ok" | "hi" | "sí"
                 )
         };
-        let complete_punctuation = prefix.ends_with(['。', '！', '？', '!', '?']);
+        let complete_punctuation = if unspaced {
+            prefix.ends_with(DRAFT_MARKS)
+        } else {
+            prefix.ends_with(['。', '！', '？', '!', '?'])
+        };
         (letters >= 2 && (units >= 2 || (standalone && (last_confirmed || complete_punctuation))))
             .then_some(prefix)
     }
@@ -241,6 +323,15 @@ impl DraftPrefix {
 
 fn without_end_marks(value: &str) -> &str {
     value.trim_end_matches(|ch: char| ch.is_whitespace() || ".?!,;:。？！、，；：…".contains(ch))
+}
+
+fn through_draft_boundary(text: &str) -> &str {
+    text.rmatch_indices(DRAFT_MARKS)
+        // An ASCII comma after a digit may be inside a number.
+        .find(|&(index, mark)| {
+            mark != "," || !text[..index].ends_with(|ch: char| ch.is_ascii_digit())
+        })
+        .map_or("", |(index, mark)| &text[..index + mark.len()])
 }
 
 fn without_dependent_tail<'a>(mut prefix: &'a str, language: &str) -> &'a str {
@@ -253,10 +344,8 @@ fn without_dependent_tail<'a>(mut prefix: &'a str, language: &str) -> &'a str {
             && (body.ends_with(['は', 'が', 'を', 'へ', 'や', 'に'])
                 || matches!(body, "しかし" | "ただし" | "ところが"))
         {
-            return body
-                .rmatch_indices(['。', '！', '？', '!', '?'])
-                .next()
-                .map_or("", |(index, mark)| &body[..index + mark.len()]);
+            prefix = through_draft_boundary(body);
+            continue;
         }
         if language == "ko" && last == body && last.ends_with(['은', '는', '을', '를']) {
             return "";
@@ -293,6 +382,119 @@ fn without_dependent_tail<'a>(mut prefix: &'a str, language: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::{DraftPrefix, EarlySentences};
+
+    #[test]
+    fn a_rewritten_early_sentence_does_not_pause_the_following_draft() {
+        let mut sentences = EarlySentences::default();
+        sentences.start(1, 1);
+        let first = "此次地震没有达到六点五级。";
+        assert_eq!(
+            sentences.confirm("zh", &format!("{first}我们用植物做防。")),
+            None
+        );
+        assert_eq!(
+            sentences.confirm("zh", &format!("{first}我们用植物做房子，用植物做衣服。")),
+            Some((1, first))
+        );
+        let tail = "我们用植物做房子，用植物做衣服，我们吃的大部分。";
+        let revised = format!("此次地震没有达到6.5级。{tail}");
+        assert_eq!(sentences.remaining("zh", &revised, false), Some(tail));
+        assert_eq!(
+            sentences.remaining("zh", &revised, true),
+            Some(revised.as_str())
+        );
+        assert_eq!(sentences.confirm("zh", &revised), None);
+        assert_eq!(sentences.row(), 2);
+    }
+
+    #[test]
+    fn a_fallback_draft_anchor_needs_one_nearby_sentence_start() {
+        let mut sentences = EarlySentences::default();
+        sentences.start(1, 1);
+        sentences.confirm("en", "The meeting starts at six. The next speaker has");
+        sentences.confirm(
+            "en",
+            "The meeting starts at six. The next speaker has joined.",
+        );
+        let value = "The meeting starts at seven. The next speaker is giving an update";
+        assert_eq!(
+            sentences.remaining("en", value, false),
+            Some("The next speaker is giving an update")
+        );
+        for value in [
+            "The meeting starts at seven, the next speaker is giving an update",
+            "The briefing has ended. The next speakerphone is broken.",
+            "The briefing has ended. The next speaker is ready. The next speaker will wait.",
+            "The meeting was postponed several times because of other things. The next speaker is ready.",
+        ] {
+            assert_eq!(sentences.remaining("en", value, false), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn an_unspaced_long_sentence_publishes_a_stable_clause_as_a_draft() {
+        let mut draft = DraftPrefix::default();
+        assert_eq!(
+            draft.observe(1, 2, "ja", "準備ができたら、順番", false),
+            None
+        );
+        assert_eq!(
+            draft.observe(1, 2, "ja", "準備ができたら、手順を確認して", false),
+            Some("準備ができたら、")
+        );
+    }
+
+    #[test]
+    fn a_short_opening_can_establish_a_draft_anchor_after_the_early_final() {
+        let mut sentences = EarlySentences::default();
+        sentences.start(1, 1);
+        sentences.confirm("ja", "お知らせです。まず");
+        assert_eq!(
+            sentences.confirm("ja", "お知らせです。まずは"),
+            Some((1, "お知らせです。"))
+        );
+        let revised = "ご連絡です。まずは手順を確認してください";
+        assert_eq!(sentences.remaining("ja", revised, false), None);
+        sentences.confirm("ja", "お知らせです。まずは手順を確認");
+        assert_eq!(sentences.remaining("ja", revised, false), None);
+        sentences.confirm("ja", "お知らせです。まずは手順を確認して");
+        assert_eq!(
+            sentences.remaining("ja", revised, false),
+            Some("まずは手順を確認してください")
+        );
+    }
+
+    #[test]
+    fn an_incomplete_clause_can_fall_back_to_a_stable_earlier_comma() {
+        let mut draft = DraftPrefix::default();
+        assert_eq!(
+            draft.observe(1, 2, "ja", "準備ができたら、駅に、順番", false),
+            None
+        );
+        assert_eq!(
+            draft.observe(1, 2, "ja", "準備ができたら、駅に、手順を確認して", false),
+            Some("準備ができたら、")
+        );
+    }
+
+    #[test]
+    fn a_draft_skips_multiple_dependent_fragments_after_a_clause() {
+        let mut draft = DraftPrefix::default();
+        assert_eq!(
+            draft.observe(1, 2, "ja", "準備ができたら、私は、駅に、順番", false),
+            None
+        );
+        assert_eq!(
+            draft.observe(
+                1,
+                2,
+                "ja",
+                "準備ができたら、私は、駅に、手順を確認して",
+                false
+            ),
+            Some("準備ができたら、")
+        );
+    }
 
     #[test]
     fn finished_sentences_get_their_own_rows_before_the_audio_window_finishes() {
