@@ -137,14 +137,14 @@ fn no_final_job_is_created_before_the_silence_boundary() {
 }
 
 #[test]
-fn continuous_speech_emits_once_at_the_fifteen_second_limit() {
+fn continuous_speech_emits_once_at_the_twelve_second_limit() {
     let mut segmenter = Segmenter::default();
     let now = Instant::now();
-    for _ in 0..149 {
+    for _ in 0..119 {
         assert!(segmenter.push(&[0.2; 1600], true, now).is_none());
     }
     let job = segmenter.push(&[0.2; 1600], true, now).unwrap();
-    assert_eq!(job.speech_ms, 15_000);
+    assert_eq!(job.speech_ms, 12_000);
     assert_eq!(job.speech_end, now);
     assert!(segmenter.push(&[0.2; 1600], true, now).is_none());
 }

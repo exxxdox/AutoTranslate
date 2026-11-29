@@ -118,7 +118,8 @@ pub const TRAILING_PAD: usize = 3_200;
 pub const MIN_SPEECH: usize = 2_400;
 pub const PREVIEW_INTERVAL: usize = 12_800;
 pub const LONG_PHRASE: usize = 128_000;
-pub const MAX_AUDIO: usize = 240_000;
+// Leave time to find a short pause after LONG_PHRASE while bounding the wait for a final.
+pub const MAX_AUDIO: usize = 12 * SAMPLE_RATE;
 const LIMIT_OVERLAP: usize = 2 * 1_536;
 // Allow up to six more 96 ms frames after the regular silence threshold.
 pub const TURN_HOLD: usize = 6 * 1_536;
@@ -843,11 +844,11 @@ mod tests {
             }
         }
         let job = job.expect("segment closes at the length limit");
-        assert_eq!(job.samples.len(), 4800 + 153 * 1536);
+        assert_eq!(job.samples.len(), 4800 + 121 * 1536);
     }
 
     #[test]
-    fn segmenter_cuts_a_long_utterance_at_fifteen_seconds() {
+    fn segmenter_cuts_a_long_utterance_at_twelve_seconds() {
         let mut segmenter = Segmenter::default();
         let mut job = None;
         for _ in 0..200 {
@@ -857,8 +858,8 @@ mod tests {
             }
         }
         let job = job.expect("segment closes at the length limit");
-        assert_eq!(job.samples.len(), 240_000);
-        assert_eq!(job.speech_ms, 15_000);
+        assert_eq!(job.samples.len(), 192_000);
+        assert_eq!(job.speech_ms, 12_000);
     }
 
     #[test]
