@@ -54,10 +54,6 @@ impl SegmentClock {
         self.previous_end = finished;
     }
 
-    pub fn subtitle_row(&mut self, segment: u64) {
-        self.timing.segment = segment;
-    }
-
     pub fn joining(mut self, previous: Self) -> Self {
         // Preserve the displayed row while measuring the pipeline from the last speech frame.
         self.timing.segment = previous.timing.segment;
